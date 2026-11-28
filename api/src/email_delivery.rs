@@ -286,6 +286,7 @@ pub enum EmailDeliveryPurpose {
     EmailChange,
     EmailChangeNew,
     EmailChangeOld,
+    SocialMailboxProof,
 }
 
 impl EmailDeliveryPurpose {
@@ -298,6 +299,7 @@ impl EmailDeliveryPurpose {
             Self::EmailChange => "email_change",
             Self::EmailChangeNew => "email_change_new",
             Self::EmailChangeOld => "email_change_old",
+            Self::SocialMailboxProof => "social_mailbox_proof",
         }
     }
 }
@@ -680,10 +682,21 @@ impl EmailDeliveryService {
         destination: &str,
         reason: EmailAdmissionRefusal,
     ) -> bool {
+        self.should_record_anonymous_refusal(tenant_id, purpose, destination, reason.as_str())
+            .await
+    }
+
+    pub(crate) async fn should_record_anonymous_refusal(
+        &self,
+        tenant_id: i64,
+        purpose: EmailDeliveryPurpose,
+        destination: &str,
+        reason: &'static str,
+    ) -> bool {
         let key = format!(
             "email_delivery:{{shared}}:audit:{}:{}:{}",
             purpose.as_str(),
-            reason.as_str(),
+            reason,
             subject_hash(tenant_id, destination)
         );
         let redis = match &self.backend {
@@ -748,6 +761,18 @@ impl EmailDeliveryService {
                 .send_verification_email(email, token, None)
                 .await
         })
+        .await
+    }
+
+    pub async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<EmailProviderOutcome, EmailSendError> {
+        self.run_provider_call(
+            EmailDeliveryPurpose::SocialMailboxProof,
+            self.sender.send_social_mailbox_code(email, code),
+        )
         .await
     }
 
@@ -979,6 +1004,13 @@ mod tests {
 
     #[async_trait]
     impl EmailSender for SlowSender {
+        async fn send_social_mailbox_code(
+            &self,
+            _email: &str,
+            _code: &str,
+        ) -> Result<(), EmailSendError> {
+            self.send().await
+        }
         async fn send_verification_email(
             &self,
             _to_email: &str,
@@ -1026,6 +1058,14 @@ mod tests {
             _new_email: &str,
             _confirm_token: &str,
             _cancel_token: &str,
+        ) -> Result<(), EmailSendError> {
+            self.send().await
+        }
+
+        async fn send_social_account_linked(
+            &self,
+            _to_email: &str,
+            _provider_name: &str,
         ) -> Result<(), EmailSendError> {
             self.send().await
         }

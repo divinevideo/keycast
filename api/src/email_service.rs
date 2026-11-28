@@ -179,6 +179,17 @@ pub trait EmailSender: Send + Sync {
         cancel_token: &str,
     ) -> Result<(), EmailSendError>;
 
+    /// Tell the account owner that a sign-in provider (Google, Apple) was linked to their
+    /// account, so an unexpected link does not go unnoticed. `provider_name` is the display name.
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError>;
+
+    async fn send_social_mailbox_code(&self, email: &str, code: &str)
+        -> Result<(), EmailSendError>;
+
     /// Get captured emails (only available in dev/test mode)
     fn get_captured_emails(&self) -> Vec<CapturedEmail> {
         vec![]
@@ -276,6 +287,22 @@ impl Default for DevEmailSender {
 
 #[async_trait]
 impl EmailSender for DevEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: email.to_string(),
+                subject: "Confirm your social sign-in".into(),
+                verification_url: None,
+                reset_url: None,
+                pin: Some(code.to_string()),
+            });
+        }
+        Ok(())
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
@@ -448,6 +475,25 @@ impl EmailSender for DevEmailSender {
                 // Store the confirm link for test inspection; cancel link goes in reset_url.
                 verification_url: Some(confirm_url),
                 reset_url: Some(cancel_url),
+                pin: None,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError> {
+        let reset_url = format!("{}/forgot-password", self.base_url);
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: to_email.to_string(),
+                subject: social_account_linked_subject(provider_name),
+                verification_url: None,
+                reset_url: Some(reset_url),
                 pin: None,
             });
         }
@@ -639,6 +685,20 @@ fn duration_from_env(name: &str, default_ms: u64) -> Duration {
 
 #[async_trait]
 impl EmailSender for SendGridEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        let text = format!("Your Keycast sign-in confirmation code is {code}. Enter it only on the Keycast sign-in screen you started. It expires in five minutes. If you did not start this sign-in, do not share the code.");
+        self.send_email(
+            email,
+            "Confirm your Keycast sign-in",
+            &html_escape(&text),
+            &text,
+        )
+        .await
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
@@ -873,6 +933,50 @@ impl EmailSender for SendGridEmailSender {
         self.send_email(to_old_email, &subject, &html_content, &text_content)
             .await
     }
+
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError> {
+        let reset_url = format!("{}/forgot-password", self.base_url);
+        let provider_html = html_escape(provider_name);
+        let subject = social_account_linked_subject(provider_name);
+        let html_content = format!(
+            r#"
+            <html>
+            <body style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                <h1 style="color: #00B488;">{provider} sign-in added</h1>
+                <p>You can now sign in to your {brand} account with {provider}. Your account, your posts and your key stay exactly as they were.</p>
+                <p style="margin: 20px 0;">
+                    <strong>Wasn't you?</strong> Reset your password right away and let the {brand} team know.
+                </p>
+                <div style="margin: 20px 0;">
+                    <a href="{reset_url}"
+                       style="background: #b00020; color: #fff; padding: 10px 20px; text-decoration: none; border-radius: 4px; display: inline-block; font-weight: bold;">
+                        Reset Password
+                    </a>
+                </div>
+            </body>
+            </html>
+            "#,
+            provider = provider_html,
+            reset_url = reset_url,
+            brand = BRAND_NAME
+        );
+        let text_content = format!(
+            "You can now sign in to your {brand} account with {provider}. Your account, your posts and your key stay exactly as they were.\n\nWasn't you? Reset your password right away and let the {brand} team know:\n{reset_url}",
+            provider = provider_name, reset_url = reset_url, brand = BRAND_NAME
+        );
+
+        self.send_email(to_email, &subject, &html_content, &text_content)
+            .await
+    }
+}
+
+/// Subject of the "sign-in provider linked" notification.
+fn social_account_linked_subject(provider_name: &str) -> String {
+    format!("{provider_name} sign-in was added to your {BRAND_NAME} account")
 }
 
 /// Create the appropriate email sender based on environment

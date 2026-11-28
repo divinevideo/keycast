@@ -1644,6 +1644,13 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::email_service::EmailSender for UnavailableSender {
+        async fn send_social_mailbox_code(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<(), crate::email_service::EmailSendError> {
+            Err(crate::email_service::EmailSendError::Unavailable)
+        }
         async fn send_verification_email(
             &self,
             _email: &str,
@@ -1686,6 +1693,13 @@ mod tests {
             _new: &str,
             _confirm: &str,
             _cancel: &str,
+        ) -> Result<(), crate::email_service::EmailSendError> {
+            Err(crate::email_service::EmailSendError::Unavailable)
+        }
+        async fn send_social_account_linked(
+            &self,
+            _email: &str,
+            _provider: &str,
         ) -> Result<(), crate::email_service::EmailSendError> {
             Err(crate::email_service::EmailSendError::Unavailable)
         }
