@@ -677,7 +677,11 @@ impl SocialIdentityVerifier {
                             })
                         })
                 }
-                SocialProvider::Apple => true,
+                SocialProvider::Apple => email.as_deref().is_some_and(|email| {
+                    email
+                        .rsplit_once('@')
+                        .is_some_and(|(_, domain)| domain == "privaterelay.appleid.com")
+                }),
             };
 
         Ok(VerifiedIdToken {
@@ -1048,6 +1052,10 @@ impl SocialLoginProviders {
 
     /// Configure providers from the environment and fetch keys from Google and Apple.
     pub fn from_env() -> Self {
+        // Production cutover must be explicit, even if provider credentials were pre-staged.
+        if std::env::var("KEYCAST_SOCIAL_LOGIN_ENABLED").as_deref() != Ok("true") {
+            return Self::unconfigured();
+        }
         let settings = SocialLoginSettings::from_env();
         let apple_tokens = AppleTokenClient::from_settings(&settings);
         tracing::info!(

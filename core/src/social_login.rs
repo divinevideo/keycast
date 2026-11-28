@@ -134,6 +134,8 @@ pub enum SocialLoginRefusal {
     EmailNotVerified,
     /// An account with this email exists but must be linked by signing in to it first.
     AccountLinkRequired(LinkRefusalReason),
+    /// Replacing an unfinished signup requires proof from the current mailbox.
+    MailboxProofRequired,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -157,10 +159,8 @@ pub enum EmailDecision {
 
 /// Decide between creating, linking and refusing from the accounts that share the email.
 ///
-/// Only confirmed accounts count. An account that never confirmed its email cannot sign in, so
-/// it does not hold the address against the provider sign-in. Linking happens only when exactly
-/// one confirmed account matches and the provider is authoritative for the address; with none,
-/// an account is created.
+/// Only confirmed accounts are link targets. Linking requires a sole confirmed match and
+/// current mailbox proof. The creation path checks proof separately before releasing claims.
 #[must_use]
 pub fn decide_for_email_matches(
     matches: &[EmailMatch],
@@ -194,6 +194,7 @@ pub async fn resolve_social_account(
     key_manager: &dyn KeyManager,
     tenant_id: i64,
     identity: &VerifiedSocialIdentity,
+    mailbox_proved: bool,
 ) -> Result<SocialAccountResolution, SocialLoginError> {
     let repo = UserIdentityRepository::new(pool.clone());
     // Generated and encrypted at most once, outside every transaction.
@@ -226,7 +227,7 @@ pub async fn resolve_social_account(
         }
 
         let matches = repo.find_users_by_email(tenant_id, email).await?;
-        match decide_for_email_matches(&matches, identity.email_authoritative) {
+        match decide_for_email_matches(&matches, identity.email_authoritative || mailbox_proved) {
             EmailDecision::Refuse(reason) => {
                 return Err(SocialLoginError::Refused(
                     SocialLoginRefusal::AccountLinkRequired(reason),
@@ -254,6 +255,11 @@ pub async fn resolve_social_account(
                 }
             }
             EmailDecision::Create => {
+                if !mailbox_proved && !matches.is_empty() {
+                    return Err(SocialLoginError::Refused(
+                        SocialLoginRefusal::MailboxProofRequired,
+                    ));
+                }
                 if new_key.is_none() {
                     new_key = Some(generate_encrypted_key(key_manager).await?);
                 }
@@ -266,6 +272,7 @@ pub async fn resolve_social_account(
                         encrypted_secret,
                         provider: identity.provider,
                         subject: &identity.subject,
+                        mailbox_proved,
                     })
                     .await?
                 {
@@ -277,6 +284,11 @@ pub async fn resolve_social_account(
                     }
                     CreateSocialAccountOutcome::EmailTaken
                     | CreateSocialAccountOutcome::SubjectTaken => continue,
+                    CreateSocialAccountOutcome::MailboxProofRequired => {
+                        return Err(SocialLoginError::Refused(
+                            SocialLoginRefusal::MailboxProofRequired,
+                        ));
+                    }
                 }
             }
         }

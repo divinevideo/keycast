@@ -25,6 +25,7 @@ use std::sync::Arc;
 use super::auth::{generate_ucan_token, LOGIN_RATE_LIMIT_MESSAGE, TOO_MANY_ATTEMPTS_CODE};
 use super::auth_observability::{record_auth_event_and_log, AuthEvent};
 use super::oauth::{extract_origin, parse_policy_scope};
+use crate::email_delivery::{EmailAdmissionRequest, EmailDeliveryPurpose, EmailDeliveryService};
 use crate::email_service::EmailSender;
 use crate::login_attempt_limiter::{LoginAttemptAdmission, LoginAttemptLimiter};
 use crate::replay_reservation::{
@@ -57,10 +58,17 @@ const AUTH_CODE_LIFETIME_MINUTES: i64 = 10;
 const MAX_REPLAY_WINDOW_SECONDS: i64 = 24 * 60 * 60;
 const APPLE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const MAX_APP_VERSION_CHARS: usize = 64;
+const MAILBOX_PROOF_TTL: u64 = 300;
+const CONSUME_MAILBOX_PROOF: &str =
+    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
 
 /// Not `Debug`: it carries the ID token and Apple's one-time code, which must never be logged.
 #[derive(Deserialize)]
 pub struct HeadlessSocialLoginRequest {
+    /// Opt in to the inbox-code continuation on clients that can present it.
+    #[serde(default)]
+    pub mailbox_proof: bool,
+    pub mailbox_code: Option<String>,
     /// `google` or `apple`.
     pub provider: String,
     /// ID token the provider returned to the app.
@@ -107,6 +115,8 @@ pub enum SocialLoginHttpError {
     InvalidRequest(String),
     InvalidToken,
     AccountLinkRequired,
+    MailboxCodeSent,
+    InvalidMailboxCode,
     EmailMissing(SocialProvider),
     EmailNotVerified(SocialProvider),
     ProviderUnavailable {
@@ -141,6 +151,18 @@ impl IntoResponse for SocialLoginHttpError {
                  password instead."
                     .to_string(),
                 "ACCOUNT_LINK_REQUIRED",
+                None,
+            ),
+            Self::MailboxCodeSent => (
+                StatusCode::CONFLICT,
+                "Enter the confirmation code sent to your email.".into(),
+                "MAILBOX_CODE_SENT",
+                None,
+            ),
+            Self::InvalidMailboxCode => (
+                StatusCode::FORBIDDEN,
+                "This confirmation code is invalid or expired.".into(),
+                "INVALID_MAILBOX_CODE",
                 None,
             ),
             Self::EmailMissing(provider) => (
@@ -362,8 +384,12 @@ fn error_status(error: &SocialLoginHttpError) -> i32 {
             StatusCode::BAD_REQUEST
         }
         SocialLoginHttpError::InvalidToken => StatusCode::UNAUTHORIZED,
-        SocialLoginHttpError::AccountLinkRequired => StatusCode::CONFLICT,
-        SocialLoginHttpError::EmailNotVerified(_) => StatusCode::FORBIDDEN,
+        SocialLoginHttpError::AccountLinkRequired | SocialLoginHttpError::MailboxCodeSent => {
+            StatusCode::CONFLICT
+        }
+        SocialLoginHttpError::EmailNotVerified(_) | SocialLoginHttpError::InvalidMailboxCode => {
+            StatusCode::FORBIDDEN
+        }
         SocialLoginHttpError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
         SocialLoginHttpError::ProviderUnavailable { .. }
         | SocialLoginHttpError::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
@@ -378,17 +404,15 @@ fn error_status(error: &SocialLoginHttpError) -> i32 {
 /// `POST /api/headless/login` returns for email and password.
 ///
 /// 1. A provider subject already linked to an account signs in to it.
-/// 2. Otherwise the one confirmed account with the email, when the provider is authoritative for
-///    the address, is linked and signed in, and its owner is emailed about the new sign-in method.
-/// 3. Otherwise, with no confirmed account, a new account is created with a fresh Nostr key and
-///    no password. Accounts that never confirmed the email cannot sign in, so they give it up.
+/// 2. Link the sole confirmed match after proof from the provider or the mailbox.
+/// 3. Otherwise create an account. An unfinished signup only gives up its email after mailbox proof.
 ///
 /// Confirmed accounts that cannot be linked safely answer `409 ACCOUNT_LINK_REQUIRED`.
 pub async fn headless_social_login(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
     Extension(providers): Extension<Arc<SocialLoginProviders>>,
-    Extension(email_sender): Extension<Arc<dyn EmailSender>>,
+    Extension(email_delivery): Extension<EmailDeliveryService>,
     headers: HeaderMap,
     payload: Result<Json<HeadlessSocialLoginRequest>, JsonRejection>,
 ) -> Result<Json<HeadlessSocialLoginResponse>, SocialLoginHttpError> {
@@ -433,7 +457,20 @@ pub async fn headless_social_login(
         &req.raw_nonce,
     )
     .await?;
-    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified).await?;
+    let binding = serde_json::json!([
+        req.client_id,
+        req.redirect_uri,
+        scope,
+        req.code_challenge,
+        req.state
+    ]);
+    let proof = MailboxProof {
+        delivery: &email_delivery,
+        binding,
+        offer: req.mailbox_proof,
+        code: req.mailbox_code.as_deref(),
+    };
+    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified, proof).await?;
 
     let code =
         match issue_authorization_code(pool, tenant_id, &req, &scope, resolution.pubkey()).await {
@@ -453,7 +490,7 @@ pub async fn headless_social_login(
         &mut audit,
         &auth_state,
         &providers,
-        email_sender.as_ref(),
+        email_delivery.sender().as_ref(),
         &verified,
         &resolution,
         req.authorization_code.as_deref(),
@@ -472,6 +509,7 @@ pub async fn headless_social_login(
 /// Not `Debug`: it carries the ID token and Apple's one-time code, which must never be logged.
 #[derive(Deserialize)]
 pub struct WebSocialLoginRequest {
+    pub mailbox_code: Option<String>,
     /// `google` or `apple`.
     pub provider: String,
     /// ID token Google Identity Services or Sign in with Apple JS returned to the login page.
@@ -507,7 +545,7 @@ pub async fn web_social_login(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
     Extension(providers): Extension<Arc<SocialLoginProviders>>,
-    Extension(email_sender): Extension<Arc<dyn EmailSender>>,
+    Extension(email_delivery): Extension<EmailDeliveryService>,
     headers: HeaderMap,
     payload: Result<Json<WebSocialLoginRequest>, JsonRejection>,
 ) -> Result<Response, SocialLoginHttpError> {
@@ -556,7 +594,14 @@ pub async fn web_social_login(
 
     let verified =
         verify_token(&mut audit, &providers, provider, &req.id_token, &raw_nonce).await?;
-    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified).await?;
+    let binding = serde_json::json!([req.client_id, req.redirect_uri]);
+    let proof = MailboxProof {
+        delivery: &email_delivery,
+        binding,
+        offer: true,
+        code: req.mailbox_code.as_deref(),
+    };
+    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified, proof).await?;
 
     let session = match session_cookie(
         &auth_state,
@@ -576,7 +621,7 @@ pub async fn web_social_login(
         &mut audit,
         &auth_state,
         &providers,
-        email_sender.as_ref(),
+        email_delivery.sender().as_ref(),
         &verified,
         &resolution,
         req.authorization_code.as_deref(),
@@ -651,11 +696,19 @@ async fn verify_token(
 
 /// Accept the token once, admit one attempt for the provider account, and find, link or create
 /// the Keycast account.
+struct MailboxProof<'a> {
+    delivery: &'a EmailDeliveryService,
+    binding: serde_json::Value,
+    offer: bool,
+    code: Option<&'a str>,
+}
+
 async fn admit_and_resolve(
     audit: &mut Audit<'_>,
     auth_state: &super::routes::AuthState,
     provider: SocialProvider,
     verified: &VerifiedIdToken,
+    proof: MailboxProof<'_>,
 ) -> Result<SocialAccountResolution, SocialLoginHttpError> {
     let pool = &auth_state.state.db;
     let tenant_id = audit.tenant_id;
@@ -669,11 +722,13 @@ async fn admit_and_resolve(
             )
             .await);
     };
-    if let Err((reason, detail, error)) = reserve_token(&redis, verified).await {
-        return Err(audit.fail(reason, Some(detail), error).await);
+    if proof.code.is_none() {
+        if let Err((reason, detail, error)) = reserve_token(&redis, verified).await {
+            return Err(audit.fail(reason, Some(detail), error).await);
+        }
     }
 
-    let limiter = LoginAttemptLimiter::new(redis);
+    let limiter = LoginAttemptLimiter::new(redis.clone());
     let limiter_subject = format!("social:{}:{}", provider.as_str(), verified.identity.subject);
     match limiter.check(tenant_id, &limiter_subject).await {
         Ok(Some(retry_after)) => {
@@ -712,15 +767,75 @@ async fn admit_and_resolve(
         }
     };
 
+    // The email code is valid only for the original verified token and OAuth request.
+    let challenge_key = format!(
+        "social_login:mailbox:{}",
+        sha256_hex(
+            &serde_json::json!([
+                tenant_id,
+                audit.endpoint(),
+                verified.token_hash,
+                proof.binding
+            ])
+            .to_string()
+        )
+    );
+    let mailbox_proved = if let Some(code) = proof.code {
+        let code = code.trim();
+        let consumed = if code.len() == 16 && code.bytes().all(|c| c.is_ascii_hexdigit()) {
+            redis
+                .invoke_script::<i64>(
+                    CONSUME_MAILBOX_PROOF,
+                    std::slice::from_ref(&challenge_key),
+                    &[sha256_hex(&code.to_ascii_lowercase())],
+                )
+                .await
+        } else {
+            Ok(0)
+        };
+        match consumed {
+            Ok(1) => true,
+            Ok(_) => {
+                let _ = reservation.record_failure().await;
+                return Err(audit
+                    .fail(
+                        "mailbox_code_invalid",
+                        None,
+                        SocialLoginHttpError::InvalidMailboxCode,
+                    )
+                    .await);
+            }
+            Err(_) => {
+                let _ = reservation.release().await;
+                return Err(audit
+                    .fail(
+                        "service_unavailable",
+                        Some("mailbox_store_unavailable"),
+                        login_unavailable(),
+                    )
+                    .await);
+            }
+        }
+    } else {
+        false
+    };
+
     let key_manager = auth_state.state.key_manager.as_ref().as_ref();
     let resolution =
-        match resolve_social_account(pool, key_manager, tenant_id, &verified.identity).await {
+        match resolve_social_account(pool, key_manager, tenant_id, &verified.identity, mailbox_proved).await {
             Ok(resolution) => {
                 if let Err(error) = reservation.clear().await {
                     // The account state already changed; failing now would only strand the user.
                     tracing::warn!("Social-login limiter reset failed: {error}");
                 }
                 resolution
+            }
+            Err(SocialLoginError::Refused(refusal)) if proof.offer && !mailbox_proved && matches!(refusal,
+                SocialLoginRefusal::MailboxProofRequired | SocialLoginRefusal::AccountLinkRequired(keycast_core::social_login::LinkRefusalReason::ProviderEmailNotAuthoritative)) => {
+                let email = verified.identity.email.as_deref().expect("mailbox refusal requires email");
+                let result = deliver_mailbox_code(&redis, audit, proof.delivery, &challenge_key, email).await;
+                let _ = reservation.release().await;
+                return Err(result);
             }
             Err(SocialLoginError::Refused(refusal)) => {
                 if let Err(error) = reservation.record_failure().await {
@@ -740,6 +855,65 @@ async fn admit_and_resolve(
     audit.pubkey = Some(resolution.pubkey().to_string());
     audit.note("outcome", resolution.label());
     Ok(resolution)
+}
+
+async fn deliver_mailbox_code(
+    redis: &crate::PrefixedRedis,
+    audit: &mut Audit<'_>,
+    delivery: &EmailDeliveryService,
+    key: &str,
+    email: &str,
+) -> SocialLoginHttpError {
+    let source = delivery.coarse_source(audit.headers);
+    let reservation = match delivery
+        .admit(EmailAdmissionRequest {
+            tenant_id: audit.tenant_id,
+            purpose: EmailDeliveryPurpose::SocialMailboxProof,
+            destinations: &[email],
+            account: None,
+            source: source.as_deref(),
+            delivery_slots: 1,
+        })
+        .await
+    {
+        Ok(reservation) => reservation,
+        Err(_) => {
+            return audit
+                .fail("mailbox_code_suppressed", None, login_unavailable())
+                .await
+        }
+    };
+    let code = format!("{:016x}", rand::random::<u64>());
+    let sent = if redis
+        .setex(key, MAILBOX_PROOF_TTL, &sha256_hex(&code))
+        .await
+        .is_ok()
+    {
+        let sent = delivery
+            .send_social_mailbox_code(email, &code)
+            .await
+            .is_ok();
+        if !sent {
+            let _ = redis.del(key).await;
+        }
+        sent
+    } else {
+        false
+    };
+    reservation.release().await;
+    if sent {
+        audit
+            .fail(
+                "mailbox_code_sent",
+                None,
+                SocialLoginHttpError::MailboxCodeSent,
+            )
+            .await
+    } else {
+        audit
+            .fail("mailbox_code_unavailable", None, login_unavailable())
+            .await
+    }
 }
 
 /// After the caller handed out a code or a session: tell the owner about a new link, keep Apple's
@@ -1105,6 +1279,11 @@ fn refusal_response(
         SocialLoginRefusal::AccountLinkRequired(reason) => (
             "account_link_required",
             Some(reason.label()),
+            SocialLoginHttpError::AccountLinkRequired,
+        ),
+        SocialLoginRefusal::MailboxProofRequired => (
+            "mailbox_proof_required",
+            None,
             SocialLoginHttpError::AccountLinkRequired,
         ),
     }

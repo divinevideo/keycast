@@ -290,7 +290,7 @@ impl Context {
                             tenant(),
                             State(auth_state),
                             Extension(providers),
-                            Extension(email_sender),
+                            Extension(keycast_api::email_delivery::EmailDeliveryService::unrestricted_for_tests(email_sender)),
                             headers,
                             payload,
                         )
@@ -663,7 +663,7 @@ async fn workspace_domain_links_through_the_hd_claim() {
 #[tokio::test]
 async fn apple_verified_email_links_to_the_verified_account() {
     let ctx = context().await;
-    let email = format!("{}@icloud.example", unique("apple"));
+    let email = format!("{}@privaterelay.appleid.com", unique("apple"));
     let existing = insert_password_user(&ctx.pool, &email, true).await;
     ctx.track(&existing);
     let nonce = unique("nonce");
@@ -675,6 +675,37 @@ async fn apple_verified_email_links_to_the_verified_account() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["pubkey"], existing.as_str());
     assert_eq!(body["created"], false);
+}
+
+#[tokio::test]
+async fn apple_third_party_email_links_after_keycast_mailbox_proof() {
+    let ctx = context().await;
+    let email = format!("{}@example.com", unique("apple"));
+    let existing = insert_password_user(&ctx.pool, &email, true).await;
+    ctx.track(&existing);
+    let nonce = unique("nonce");
+    let token = TokenSpec::apple(&unique("apple-sub"), &email, &nonce).sign();
+    let mut req = request("apple", &token, &nonce);
+    req["mailbox_proof"] = true.into();
+    let (status, body) = ctx.post(req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "MAILBOX_CODE_SENT");
+    assert_eq!(identity_count(&ctx.pool, &existing).await, 0);
+    let code = ctx
+        .email_sender
+        .get_captured_emails()
+        .into_iter()
+        .find_map(|message| (message.to == email).then_some(message.pin).flatten())
+        .unwrap();
+    req["mailbox_code"] = code.into();
+    let (status, body) = ctx.post(req.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["pubkey"], existing.as_str());
+    assert_eq!(body["created"], false);
+    let (status, body) = ctx.post(req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "INVALID_MAILBOX_CODE");
+    ctx.cleanup().await;
 }
 
 #[tokio::test]
@@ -764,7 +795,25 @@ async fn an_unconfirmed_account_gives_up_its_email_to_a_new_account() {
     let nonce = unique("nonce");
     let token = TokenSpec::google(&unique("google-sub"), &email, &nonce).sign();
 
-    let (status, body) = ctx.post(request("google", &token, &nonce)).await;
+    let mut req = request("google", &token, &nonce);
+    req["mailbox_proof"] = true.into();
+    let (status, body) = ctx.post(req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "MAILBOX_CODE_SENT");
+    let held: Option<String> = sqlx::query_scalar("SELECT email FROM users WHERE pubkey = $1")
+        .bind(&unconfirmed)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(held.as_deref() == Some(email.as_str()));
+    let code = ctx
+        .email_sender
+        .get_captured_emails()
+        .into_iter()
+        .find_map(|message| (message.to == email).then_some(message.pin).flatten())
+        .unwrap();
+    req["mailbox_code"] = code.into();
+    let (status, body) = ctx.post(req).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["created"], true);
@@ -941,6 +990,7 @@ async fn an_account_confirmed_meanwhile_keeps_its_email_and_is_linked() {
             encrypted_secret: &keys.secret_key().to_secret_bytes(),
             provider: SocialProvider::Google,
             subject: &unique("google-sub"),
+            mailbox_proved: false,
         })
         .await
         .expect("create account");
@@ -1653,7 +1703,7 @@ impl Context {
                                 tenant(),
                                 State(auth_state),
                                 Extension(providers),
-                                Extension(email_sender),
+                                Extension(keycast_api::email_delivery::EmailDeliveryService::unrestricted_for_tests(email_sender)),
                                 headers,
                                 payload,
                             )
@@ -2003,6 +2053,6 @@ async fn login_page_links_like_the_app_and_refuses_what_the_app_refuses() {
     assert!(linked.cookie("keycast_session").is_some());
     assert!(notified, "the owner hears about the new sign-in method");
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
-    assert_eq!(refused.json()["code"], "ACCOUNT_LINK_REQUIRED");
+    assert_eq!(refused.json()["code"], "MAILBOX_CODE_SENT");
     assert!(refused.cookie("keycast_session").is_none());
 }

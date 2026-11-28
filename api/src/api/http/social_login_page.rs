@@ -163,6 +163,24 @@ const SCRIPT: &str = r#"
                 (byte) => byte.toString(16).padStart(2, '0')
             ).join('');
             let busy = false;
+            let pendingProof = null;
+            const proofForm = document.createElement('form');
+            const proofInput = document.createElement('input');
+            const proofButton = document.createElement('button');
+            proofForm.hidden = true;
+            proofInput.setAttribute('aria-label', 'Email confirmation code');
+            proofInput.autocomplete = 'one-time-code';
+            proofInput.placeholder = 'Email confirmation code';
+            proofInput.required = true;
+            proofInput.maxLength = 16;
+            proofButton.type = 'submit';
+            proofButton.textContent = 'Confirm and continue';
+            proofForm.append(proofInput, proofButton);
+            section.append(proofForm);
+            proofForm.addEventListener('submit', (event) => {
+                event.preventDefault();
+                if (pendingProof) submit(...pendingProof, proofInput.value);
+            });
 
             // The section disappears when no provider can be offered after all.
             function hideProvider(element) {
@@ -175,9 +193,15 @@ const SCRIPT: &str = r#"
                 hideProvider(provider === 'apple' ? appleButton : googleButton);
             };
 
-            async function submit(provider, idToken, authorizationCode) {
+            async function submit(provider, idToken, authorizationCode, mailboxCode) {
                 if (busy) return;
                 busy = true;
+                proofButton.disabled = true;
+                if (!mailboxCode) {
+                    pendingProof = null;
+                    proofInput.value = '';
+                    proofForm.hidden = true;
+                }
                 if (appleButton) appleButton.disabled = true;
                 hideError();
                 try {
@@ -189,12 +213,22 @@ const SCRIPT: &str = r#"
                             provider,
                             id_token: idToken,
                             authorization_code: authorizationCode || undefined,
+                            mailbox_code: mailboxCode || undefined,
                             client_id: clientId,
                             redirect_uri: redirectUri
                         })
                     });
                     if (!response.ok) {
                         const data = await response.json().catch(() => ({}));
+                        if (data.code === 'MAILBOX_CODE_SENT') {
+                            pendingProof = [provider, idToken, authorizationCode];
+                            proofForm.hidden = false;
+                            proofInput.focus();
+                        } else if (data.code !== 'INVALID_MAILBOX_CODE') {
+                            pendingProof = null;
+                            proofInput.value = '';
+                            proofForm.hidden = true;
+                        }
                         // The email form is how an existing password account signs in.
                         if (data.code === 'ACCOUNT_LINK_REQUIRED') showForm('login');
                         showError(data.error || 'Sign-in failed. Please try again.');
@@ -211,6 +245,7 @@ const SCRIPT: &str = r#"
                     showError('Request failed: ' + e.message);
                 } finally {
                     busy = false;
+                    proofButton.disabled = false;
                     if (appleButton) appleButton.disabled = false;
                 }
             }

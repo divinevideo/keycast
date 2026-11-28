@@ -393,11 +393,14 @@ kubectl rollout restart deployment/keycast -n identity
 `POST /api/headless/social-login` (native apps) and the buttons on the hosted login page
 (`POST /api/oauth/social-login`) are off until they are configured; a provider without
 configuration answers `503 PROVIDER_UNAVAILABLE`, the login page shows no button for it, and the
-server starts normally. The apps and the login page are configured separately. `cloudbuild.yaml`
-contains the Cloud Run configuration; the GKE overlays do not configure these providers.
+server starts normally. Both providers stay disabled in the checked-in deployment until an explicit
+cutover. Before the cutover, verify the native and hosted clients, mailbox code delivery (including
+private relay), and Apple grant revocation in a non-production environment. Configure both providers
+and enable them together in a separately authorized deployment. Merging this code does not enable them.
 
 | Variable | Kind | Purpose |
 |----------|------|---------|
+| `KEYCAST_SOCIAL_LOGIN_ENABLED` | plain | Set to `true` only for an intentional enablement; absent or any other value disables both providers |
 | `GOOGLE_CLIENT_IDS` | plain | Comma-separated Google server (web) OAuth client IDs, the accepted `aud` |
 | `GOOGLE_AUTHORIZED_PARTIES` | plain | Comma-separated Google iOS and Android OAuth client IDs, the accepted `azp`. Google stays off unless both Google variables are set |
 | `APPLE_CLIENT_IDS` | plain | Comma-separated app bundle IDs (production and staging), the accepted `aud` |

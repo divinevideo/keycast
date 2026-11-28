@@ -29,6 +29,7 @@ pub struct NewSocialAccount<'a> {
     pub encrypted_secret: &'a [u8],
     pub provider: SocialProvider,
     pub subject: &'a str,
+    pub mailbox_proved: bool,
 }
 
 /// Result of [`UserIdentityRepository::create_account`].
@@ -40,6 +41,8 @@ pub enum CreateSocialAccountOutcome {
     /// A confirmed account holds this email now, for example because its owner confirmed it
     /// meanwhile. Resolve again.
     EmailTaken,
+    /// An unfinished signup still holds the address.
+    MailboxProofRequired,
     /// Another request linked this provider subject first. Resolve again.
     SubjectTaken,
 }
@@ -190,6 +193,9 @@ impl UserIdentityRepository {
         let matches = lock_email_matches(&mut tx, account.tenant_id, account.email).await?;
         if matches.iter().any(|m| m.email_verified) {
             return Ok(CreateSocialAccountOutcome::EmailTaken);
+        }
+        if !matches.is_empty() && !account.mailbox_proved {
+            return Ok(CreateSocialAccountOutcome::MailboxProofRequired);
         }
         let released = if matches.is_empty() {
             Vec::new()

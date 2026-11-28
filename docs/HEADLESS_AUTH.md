@@ -113,20 +113,20 @@ How the account is found:
 1. The provider account (`sub`) is already linked: sign in to that account.
 2. Otherwise the provider must report a verified email (`400 EMAIL_MISSING`,
    `403 EMAIL_NOT_VERIFIED`).
-3. Only accounts that confirmed the email (compared ignoring case) count. An account that never
-   confirmed it cannot sign in, so it does not hold the address.
-4. No confirmed account uses the email: create one with a fresh Nostr key, the verified email and
-   no password. In the same transaction the email is removed from any unconfirmed accounts that
-   still carry it, together with their verification, password reset and email change links, so
-   none of those links works any more. Their rows are kept without an email. The success audit
-   event then has the reason `unconfirmed_email_released` and lists them.
-5. Exactly one confirmed account uses it and the provider is authoritative for the address: link
-   and sign in, and email the account owner that the sign-in method was added. Google is
-   authoritative for `@gmail.com` / `@googlemail.com` addresses and for Google Workspace accounts
-   (`hd` claim); Apple for every address it reports as verified.
-6. Anything else (a Google address on another domain, several confirmed accounts that differ only
-   in letter case) answers `409 ACCOUNT_LINK_REQUIRED`: the person signs in with their password
-   instead.
+3. If no account holds the address, create one with a fresh Nostr key and no password or inbox step.
+4. If an unfinished signup holds it, Keycast first checks the mailbox. Only after proof does the
+   account-creation transaction release the address and clear the unfinished signup's outstanding links.
+5. Exactly one confirmed account matches: link and notify the owner once the provider establishes
+   current mailbox control or Keycast checks the mailbox. Google is authoritative for Gmail and
+   Workspace (`hd`); Apple is authoritative for its private relay addresses, not other addresses.
+6. Multiple confirmed accounts differing only in letter case answer `409 ACCOUNT_LINK_REQUIRED`.
+
+Native clients that can prompt for confirmation send `mailbox_proof: true`. On `409 MAILBOX_CODE_SENT`,
+prompt for the code and repeat the original request with `mailbox_code` added. Keep the same provider
+token, nonce and OAuth request parameters. The code is single-use and expires after five minutes or
+when the provider token stops being accepted, whichever comes first. If the token or code expires,
+start a new sign-in. Clients without the prompt receive `409 ACCOUNT_LINK_REQUIRED` rather than
+silently bypassing the inbox check. The hosted login page presents the code prompt directly.
 
 An account created this way has no password. Password-protected operations (export key, change
 password, email or key) answer `409 PASSWORD_NOT_SET` until the person sets one. First-password

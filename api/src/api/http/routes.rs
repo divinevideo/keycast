@@ -99,6 +99,7 @@ pub fn api_routes(
         .route("/oauth/login", post(oauth::oauth_login))
         .route("/oauth/register", post(oauth::oauth_register))
         .route("/oauth/social-login", post(social_login::web_social_login))
+        .layer(axum::Extension(email_delivery.clone()))
         .layer(axum::Extension(social_providers.clone()))
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
@@ -290,6 +291,7 @@ pub fn api_routes(
             post(social_login::headless_social_login),
         )
         .layer(axum::Extension(social_providers))
+        .layer(axum::Extension(email_delivery.clone()))
         .with_state(auth_state.clone());
 
     // Admin routes (for preloaded accounts and claim tokens)

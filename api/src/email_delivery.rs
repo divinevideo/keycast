@@ -286,6 +286,7 @@ pub enum EmailDeliveryPurpose {
     EmailChange,
     EmailChangeNew,
     EmailChangeOld,
+    SocialMailboxProof,
 }
 
 impl EmailDeliveryPurpose {
@@ -298,6 +299,7 @@ impl EmailDeliveryPurpose {
             Self::EmailChange => "email_change",
             Self::EmailChangeNew => "email_change_new",
             Self::EmailChangeOld => "email_change_old",
+            Self::SocialMailboxProof => "social_mailbox_proof",
         }
     }
 }
@@ -762,6 +764,18 @@ impl EmailDeliveryService {
         .await
     }
 
+    pub async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<EmailProviderOutcome, EmailSendError> {
+        self.run_provider_call(
+            EmailDeliveryPurpose::SocialMailboxProof,
+            self.sender.send_social_mailbox_code(email, code),
+        )
+        .await
+    }
+
     pub async fn send_claim_confirmation(
         &self,
         email: &str,
@@ -990,6 +1004,13 @@ mod tests {
 
     #[async_trait]
     impl EmailSender for SlowSender {
+        async fn send_social_mailbox_code(
+            &self,
+            _email: &str,
+            _code: &str,
+        ) -> Result<(), EmailSendError> {
+            self.send().await
+        }
         async fn send_verification_email(
             &self,
             _to_email: &str,

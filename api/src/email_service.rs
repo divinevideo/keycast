@@ -187,6 +187,9 @@ pub trait EmailSender: Send + Sync {
         provider_name: &str,
     ) -> Result<(), EmailSendError>;
 
+    async fn send_social_mailbox_code(&self, email: &str, code: &str)
+        -> Result<(), EmailSendError>;
+
     /// Get captured emails (only available in dev/test mode)
     fn get_captured_emails(&self) -> Vec<CapturedEmail> {
         vec![]
@@ -284,6 +287,22 @@ impl Default for DevEmailSender {
 
 #[async_trait]
 impl EmailSender for DevEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: email.to_string(),
+                subject: "Confirm your social sign-in".into(),
+                verification_url: None,
+                reset_url: None,
+                pin: Some(code.to_string()),
+            });
+        }
+        Ok(())
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
@@ -666,6 +685,20 @@ fn duration_from_env(name: &str, default_ms: u64) -> Duration {
 
 #[async_trait]
 impl EmailSender for SendGridEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        let text = format!("Your Keycast sign-in confirmation code is {code}. Enter it only on the Keycast sign-in screen you started. It expires in five minutes. If you did not start this sign-in, do not share the code.");
+        self.send_email(
+            email,
+            "Confirm your Keycast sign-in",
+            &html_escape(&text),
+            &text,
+        )
+        .await
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
