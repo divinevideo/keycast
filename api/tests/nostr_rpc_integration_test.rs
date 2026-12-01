@@ -2177,6 +2177,7 @@ async fn account_status_cache_removes_the_warm_pool_dependency() {
             status: "suspended".to_string(),
             reason: Some("cache invalidation test".to_string()),
             actor: None,
+            expected_status: None,
         }),
     )
     .await
@@ -2207,6 +2208,7 @@ async fn account_status_cache_removes_the_warm_pool_dependency() {
             status: "active".to_string(),
             reason: None,
             actor: None,
+            expected_status: None,
         }),
     )
     .await

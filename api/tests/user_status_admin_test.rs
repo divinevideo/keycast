@@ -932,3 +932,227 @@ async fn test_set_user_status_unsuspend_with_actor_writes_audit_row() {
     assert_eq!(rows[0].metadata_json["new_status"], "active");
     assert!(rows[0].metadata_json["reason"].is_null());
 }
+
+// --- expected_status: conditional (compare-and-set) status writes ---
+
+/// PUT /admin/users/:pubkey/status with an arbitrary JSON body; returns the
+/// status code and parsed JSON body.
+async fn put_status(
+    pool: &PgPool,
+    pubkey: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = build_app(create_test_auth_state(pool.clone()))
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/admin/users/{}/status", pubkey))
+                .header("authorization", format!("Bearer {}", SERVICE_TOKEN))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_string(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+async fn suspend_directly(pool: &PgPool, pubkey: &str) {
+    UserRepository::new(pool.clone())
+        .set_user_status(
+            pubkey,
+            TENANT_ID,
+            &keycast_core::types::user::UserStatus::Suspended,
+            Some("age_review"),
+        )
+        .await
+        .unwrap();
+}
+
+/// The write applies when the stored status is the expected one, with the same
+/// result, audit row and reason handling as an unconditional write.
+#[tokio::test]
+async fn test_expected_status_match_applies_the_write() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    let actor = Keys::generate().public_key().to_hex();
+    suspend_directly(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended", "actor": actor}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "active");
+    assert!(body.get("suspended_reason").is_none());
+    let audit = read_status_audit_rows(&pool, &pubkey).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].metadata_json["old_status"], "suspended");
+    assert_eq!(audit[0].metadata_json["new_status"], "active");
+}
+
+/// A stale expectation answers 409 with the machine-readable status_mismatch
+/// code, and nothing happens: row untouched, no audit row.
+#[tokio::test]
+async fn test_expected_status_mismatch_conflicts_and_changes_nothing() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    let actor = Keys::generate().public_key().to_hex();
+    // The caller last read "suspended", but a moderator has since banned the
+    // account: the expectation is stale.
+    UserRepository::new(pool.clone())
+        .set_user_status(
+            &pubkey,
+            TENANT_ID,
+            &keycast_core::types::user::UserStatus::Banned,
+            Some("moderation"),
+        )
+        .await
+        .unwrap();
+    let updated_before: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM users WHERE pubkey = $1 AND tenant_id = $2")
+            .bind(&pubkey)
+            .bind(TENANT_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended", "actor": actor}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("status_mismatch"),
+        "unexpected body: {body}"
+    );
+    let (status, reason, suspended_at): (String, Option<String>, Option<chrono::DateTime<Utc>>) =
+        sqlx::query_as(
+            "SELECT status, suspended_reason, suspended_at FROM users \
+             WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(&pubkey)
+        .bind(TENANT_ID)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "banned");
+    assert_eq!(reason.as_deref(), Some("moderation"));
+    assert!(suspended_at.is_some());
+    // The UPDATE matched no row at all: even updated_at was not touched.
+    let updated_after: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT updated_at FROM users WHERE pubkey = $1 AND tenant_id = $2")
+            .bind(&pubkey)
+            .bind(TENANT_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(updated_after, updated_before);
+    assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
+}
+
+/// Without expected_status the write stays unconditional.
+#[tokio::test]
+async fn test_expected_status_absent_still_overwrites_any_status() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+
+    let (code, body) = put_status(&pool, &pubkey, serde_json::json!({"status": "active"})).await;
+
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "active");
+}
+
+/// An expected_status outside the known set is rejected like an unknown
+/// status, before touching the database.
+#[tokio::test]
+async fn test_expected_status_unknown_value_rejected() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "frozen"}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("expected_status"));
+    let (status,): (String,) =
+        sqlx::query_as("SELECT status FROM users WHERE pubkey = $1 AND tenant_id = $2")
+            .bind(&pubkey)
+            .bind(TENANT_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "suspended");
+}
+
+/// A missing account stays a 404 (not a 409) when expected_status is present,
+/// so callers can still tell "not applicable" from "changed under you".
+#[tokio::test]
+async fn test_expected_status_unknown_user_is_not_found() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let fake_pubkey = Keys::generate().public_key().to_hex();
+
+    let (code, _) = put_status(
+        &pool,
+        &fake_pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended"}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+/// Two conditional writers that both expected "suspended": exactly one write
+/// applies and the other gets 409 (a ban or other status change landing first
+/// makes the lift lose).
+#[tokio::test]
+async fn test_expected_status_concurrent_writers_exactly_one_wins() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+
+    let lift = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended"}),
+    );
+    let ban = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({"status": "banned", "reason": "moderation", "expected_status": "suspended"}),
+    );
+    let ((lift_code, _), (ban_code, _)) = tokio::join!(lift, ban);
+
+    let mut codes = [lift_code, ban_code];
+    codes.sort();
+    assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+}
