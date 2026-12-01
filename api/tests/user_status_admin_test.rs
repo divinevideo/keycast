@@ -942,7 +942,17 @@ async fn put_status(
     pubkey: &str,
     body: serde_json::Value,
 ) -> (StatusCode, serde_json::Value) {
-    let resp = build_app(create_test_auth_state(pool.clone()))
+    put_status_with(create_test_auth_state(pool.clone()), pubkey, body).await
+}
+
+/// Like [`put_status`] but on a caller-supplied state, so a test can share one
+/// account-status cache with the request and inspect it afterwards.
+async fn put_status_with(
+    auth_state: AuthState,
+    pubkey: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let resp = build_app(auth_state)
         .oneshot(
             Request::builder()
                 .method("PUT")
@@ -1064,6 +1074,88 @@ async fn test_expected_status_mismatch_conflicts_and_changes_nothing() {
             .unwrap();
     assert_eq!(updated_after, updated_before);
     assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
+}
+
+async fn warm_cache_entry(auth_state: &AuthState, pubkey: &str, status: &str) {
+    auth_state
+        .state
+        .account_status_cache
+        .insert(
+            (TENANT_ID, pubkey.to_string()),
+            keycast_api::state::AccountGateState::Present {
+                status: status.to_string(),
+                verified_minor: false,
+            },
+        )
+        .await;
+}
+
+/// A 409 wrote nothing, so a warm account-status cache entry must survive it.
+#[tokio::test]
+async fn test_expected_status_mismatch_keeps_the_account_status_cache_entry() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    UserRepository::new(pool.clone())
+        .set_user_status(
+            &pubkey,
+            TENANT_ID,
+            &keycast_core::types::user::UserStatus::Banned,
+            Some("moderation"),
+        )
+        .await
+        .unwrap();
+    let auth_state = create_test_auth_state(pool.clone());
+    warm_cache_entry(&auth_state, &pubkey, "banned").await;
+
+    let (code, _) = put_status_with(
+        auth_state.clone(),
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended"}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert!(
+        auth_state
+            .state
+            .account_status_cache
+            .get(&(TENANT_ID, pubkey.clone()))
+            .await
+            .is_some(),
+        "a 409 must not invalidate the cached account status"
+    );
+}
+
+/// Converse: a conditional write that applies still invalidates the cache entry.
+#[tokio::test]
+async fn test_expected_status_match_invalidates_the_account_status_cache_entry() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let auth_state = create_test_auth_state(pool.clone());
+    warm_cache_entry(&auth_state, &pubkey, "suspended").await;
+
+    let (code, _) = put_status_with(
+        auth_state.clone(),
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status": "suspended"}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::OK);
+    assert!(
+        auth_state
+            .state
+            .account_status_cache
+            .get(&(TENANT_ID, pubkey.clone()))
+            .await
+            .is_none(),
+        "an applied conditional write must invalidate the cached account status"
+    );
 }
 
 /// Without expected_status the write stays unconditional.
