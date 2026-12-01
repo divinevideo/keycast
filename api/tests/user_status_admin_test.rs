@@ -1247,4 +1247,19 @@ async fn test_expected_status_concurrent_writers_exactly_one_wins() {
     let mut codes = [lift_code, ban_code];
     codes.sort();
     assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+
+    // The account ends in the winner's requested status, not the loser's.
+    let winner_status = if lift_code == StatusCode::OK {
+        "active"
+    } else {
+        "banned"
+    };
+    let final_status: String =
+        sqlx::query_scalar("SELECT status FROM users WHERE pubkey = $1 AND tenant_id = $2")
+            .bind(&pubkey)
+            .bind(TENANT_ID)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(final_status, winner_status);
 }
