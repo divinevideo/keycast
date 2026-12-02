@@ -1605,18 +1605,48 @@ impl UserRepository {
         status: &UserStatus,
         reason: Option<&str>,
     ) -> Result<StatusTransition, RepositoryError> {
+        // With no precondition the only way to write nothing is a missing account,
+        // which set_user_status_if already reports as NotFound.
+        self.set_user_status_if(pubkey, tenant_id, status, reason, None)
+            .await?
+            .ok_or_else(|| RepositoryError::NotFound("user not found".to_string()))
+    }
+
+    /// Like [`Self::set_user_status`], but when `expected` is `Some` the write is a
+    /// single compare-and-set: the UPDATE only matches a row whose current status
+    /// equals `expected`, so a concurrent ban or other status change cannot be
+    /// overwritten between the caller's read and this write. (A same-status
+    /// re-suspend still matches; the compare is on `status` only.)
+    ///
+    /// Returns `Ok(None)` when the account exists but its status is not `expected`
+    /// (nothing was written), and `NotFound` when the account does not exist.
+    pub async fn set_user_status_if(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+        status: &UserStatus,
+        reason: Option<&str>,
+        expected: Option<&UserStatus>,
+    ) -> Result<Option<StatusTransition>, RepositoryError> {
         let now = Utc::now();
         let suspended_reason: Option<&str> = if status.is_active() { None } else { reason };
         // When setting to active, clear suspended_at. When restricting, preserve existing
         // suspended_at if already set (escalation), otherwise set it now.
+        // `$7 IS NULL OR status = $7` keeps the unconditional path unchanged.
+        //
+        // The preserve reads the row's own `users.suspended_at`, not the `old` CTE:
+        // under READ COMMITTED an UPDATE that waited on a concurrent writer's row
+        // lock re-checks its WHERE and evaluates SET against the newly committed
+        // row, but `old` keeps the statement-start snapshot and could preserve a
+        // stale timestamp.
         let row: Option<StatusTransition> = sqlx::query_as(
             "WITH old AS (SELECT status, suspended_at FROM users WHERE pubkey = $5 AND tenant_id = $6) \
              UPDATE users SET status = $1, suspended_reason = $2, \
                suspended_at = CASE WHEN $1 = 'active' THEN NULL \
-                                   WHEN (SELECT suspended_at FROM old) IS NOT NULL THEN (SELECT suspended_at FROM old) \
+                                   WHEN users.suspended_at IS NOT NULL THEN users.suspended_at \
                                    ELSE $3 END, \
                updated_at = $4 \
-             WHERE pubkey = $5 AND tenant_id = $6 \
+             WHERE pubkey = $5 AND tenant_id = $6 AND ($7::text IS NULL OR status = $7) \
              RETURNING (SELECT status FROM old), users.status, users.suspended_reason, users.suspended_at",
         )
         .bind(status.as_str())
@@ -1625,10 +1655,43 @@ impl UserRepository {
         .bind(now)
         .bind(pubkey)
         .bind(tenant_id)
+        .bind(expected.map(UserStatus::as_str))
         .fetch_optional(&self.pool)
         .await?;
 
-        row.ok_or_else(|| RepositoryError::NotFound("user not found".to_string()))
+        if let Some((old_status, new_status, reason, at)) = row {
+            // RETURNING's old status comes from the `old` CTE's statement-start
+            // snapshot. With a precondition, a written row matched `status = $7`
+            // on the current row, so the true old status is `expected` itself.
+            // Without one, the snapshot value is returned as it always was (a
+            // concurrent unconditional writer can make it stale; pre-existing).
+            let old_status = match expected {
+                Some(expected) => expected.clone(),
+                None => old_status,
+            };
+            return Ok(Some((old_status, new_status, reason, at)));
+        }
+
+        // No row updated. Without a precondition that can only mean the account is
+        // missing: answer exactly as the single unconditional statement always did,
+        // with no follow-up read (which could race an insert into a spurious 409).
+        if expected.is_none() {
+            return Err(RepositoryError::NotFound("user not found".to_string()));
+        }
+        // With a precondition: either the account is missing or its status differs.
+        // The follow-up read only picks the outcome; nothing is written. An insert
+        // or delete landing between the UPDATE and this read can swap 404 and 409;
+        // both mean nothing was written and the caller treats either as not done.
+        let exists: Option<(i32,)> =
+            sqlx::query_as("SELECT 1 FROM users WHERE pubkey = $1 AND tenant_id = $2")
+                .bind(pubkey)
+                .bind(tenant_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match exists {
+            Some(_) => Ok(None),
+            None => Err(RepositoryError::NotFound("user not found".to_string())),
+        }
     }
 
     /// Check if username is available (excluding a specific pubkey).

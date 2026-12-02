@@ -2544,6 +2544,11 @@ pub struct SetUserStatusRequest {
     /// actor_pubkey is NOT NULL, so an absent actor falls back to log-only
     /// (same contract as clear_verified_minor_admin).
     pub actor: Option<String>,
+    /// Optional precondition. When present the status is written only if the
+    /// account's current status equals this value (a single compare-and-set in
+    /// the database); otherwise nothing is written and the response is 409 with
+    /// a `status_mismatch:` error. Absent: the write is unconditional.
+    pub expected_status: Option<String>,
 }
 
 pub async fn set_user_status_admin(
@@ -2564,6 +2569,18 @@ pub async fn set_user_status_admin(
         _ => {
             return Err(ApiError::bad_request(
                 "Invalid status. Must be: active, suspended, banned",
+            ))
+        }
+    };
+
+    let expected_status = match req.expected_status.as_deref() {
+        None => None,
+        Some("active") => Some(UserStatus::Active),
+        Some("suspended") => Some(UserStatus::Suspended),
+        Some("banned") => Some(UserStatus::Banned),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Invalid expected_status. Must be: active, suspended, banned",
             ))
         }
     };
@@ -2596,9 +2613,22 @@ pub async fn set_user_status_admin(
     } else {
         reason_clean.as_deref()
     };
-    let (old_status, updated_status, suspended_reason, suspended_at) = user_repo
-        .set_user_status(&pubkey, tenant_id, &status, reason)
-        .await?;
+    let Some((old_status, updated_status, suspended_reason, suspended_at)) = user_repo
+        .set_user_status_if(
+            &pubkey,
+            tenant_id,
+            &status,
+            reason,
+            expected_status.as_ref(),
+        )
+        .await?
+    else {
+        // Precondition failed: nothing was written, so no cache invalidation,
+        // audit row or status-change log. The caller re-reads and decides.
+        return Err(ApiError::conflict(
+            "status_mismatch: account status is not the expected_status",
+        ));
+    };
     super::nostr_rpc::invalidate_account_status_cache(
         &auth_state.state.account_status_cache,
         &pubkey,
@@ -2650,7 +2680,7 @@ pub async fn set_user_status_admin(
         }
     }
 
-    // set_user_status doesn't return verified_minor or email state, so fetch
+    // set_user_status_if doesn't return verified_minor or email state, so fetch
     // them separately. This is the write path (infrequent), so the extra query
     // is acceptable. Status fields come from the update above, not this read.
     let (verified_minor, verified_minor_at, email_unconfirmed) = user_repo
