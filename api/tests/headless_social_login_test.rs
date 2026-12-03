@@ -570,6 +570,7 @@ async fn new_google_user_gets_an_account_and_a_code_that_exchanges() {
             redirect_uri: Some(REDIRECT_URI.to_string()),
             code_verifier: Some(CODE_VERIFIER.to_string()),
             refresh_token: None,
+            device_code: None,
         }),
     )
     .await
