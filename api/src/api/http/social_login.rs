@@ -808,7 +808,7 @@ async fn admit_and_resolve(
                     CONSUME_MAILBOX_PROOF,
                     std::slice::from_ref(&challenge_key),
                     &[
-                        mailbox_code_hash(&challenge_key, &code),
+                        mailbox_code_hash(&auth_state.state.server_keys, &challenge_key, &code),
                         MAILBOX_CODE_MAX_ATTEMPTS.to_string(),
                     ],
                 )
@@ -856,7 +856,15 @@ async fn admit_and_resolve(
             Err(SocialLoginError::Refused(refusal)) if proof.offer && !mailbox_proved && matches!(refusal,
                 SocialLoginRefusal::MailboxProofRequired | SocialLoginRefusal::AccountLinkRequired(keycast_core::social_login::LinkRefusalReason::ProviderEmailNotAuthoritative)) => {
                 let email = verified.identity.email.as_deref().expect("mailbox refusal requires email");
-                let result = deliver_mailbox_code(&redis, audit, proof.delivery, &challenge_key, email).await;
+                let result = deliver_mailbox_code(
+                    &redis,
+                    audit,
+                    proof.delivery,
+                    &auth_state.state.server_keys,
+                    &challenge_key,
+                    email,
+                )
+                .await;
                 let _ = reservation.release().await;
                 return Err(result);
             }
@@ -892,15 +900,30 @@ fn is_mailbox_code(code: &str) -> bool {
     code.len() == MAILBOX_CODE_DIGITS && code.bytes().all(|c| c.is_ascii_digit())
 }
 
-/// Bound to the challenge key, so one stored hash says nothing about a code for another sign-in.
-fn mailbox_code_hash(challenge_key: &str, code: &str) -> String {
-    sha256_hex(&format!("{challenge_key}:{code}"))
+/// Keyed with a secret derived from the server key, so someone who can read Redis but not the
+/// server's secrets cannot try all million codes against the stored value. Bound to the challenge
+/// key, so one stored value says nothing about a code for another sign-in.
+fn mailbox_code_hash(server_keys: &nostr_sdk::Keys, challenge_key: &str, code: &str) -> String {
+    use hkdf::hmac::{Hmac, Mac};
+    type HmacSha256 = Hmac<sha2::Sha256>;
+
+    let secret = zeroize::Zeroizing::new(server_keys.secret_key().secret_bytes());
+    let mut derive =
+        HmacSha256::new_from_slice(secret.as_slice()).expect("HMAC accepts any key length");
+    derive.update(b"keycast/social-login/mailbox-code/v1");
+    let key = zeroize::Zeroizing::new(derive.finalize().into_bytes());
+    let mut mac = HmacSha256::new_from_slice(key.as_slice()).expect("HMAC accepts any key length");
+    mac.update(challenge_key.as_bytes());
+    mac.update(b":");
+    mac.update(code.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 async fn deliver_mailbox_code(
     redis: &crate::PrefixedRedis,
     audit: &mut Audit<'_>,
     delivery: &EmailDeliveryService,
+    server_keys: &nostr_sdk::Keys,
     key: &str,
     email: &str,
 ) -> SocialLoginHttpError {
@@ -928,7 +951,10 @@ async fn deliver_mailbox_code(
         .invoke_script::<i64>(
             STORE_MAILBOX_PROOF,
             &[key.to_string()],
-            &[mailbox_code_hash(key, &code), MAILBOX_PROOF_TTL.to_string()],
+            &[
+                mailbox_code_hash(server_keys, key, &code),
+                MAILBOX_PROOF_TTL.to_string(),
+            ],
         )
         .await
         .is_ok()
@@ -1506,14 +1532,26 @@ mod tests {
 
     #[test]
     fn a_code_hash_depends_on_the_sign_in_it_belongs_to() {
+        let keys = nostr_sdk::Keys::generate();
         assert_eq!(
-            mailbox_code_hash("social_login:mailbox_code:a", "482913"),
-            mailbox_code_hash("social_login:mailbox_code:a", "482913")
+            mailbox_code_hash(&keys, "social_login:mailbox_code:a", "482913"),
+            mailbox_code_hash(&keys, "social_login:mailbox_code:a", "482913")
         );
         assert_ne!(
-            mailbox_code_hash("social_login:mailbox_code:a", "482913"),
-            mailbox_code_hash("social_login:mailbox_code:b", "482913")
+            mailbox_code_hash(&keys, "social_login:mailbox_code:a", "482913"),
+            mailbox_code_hash(&keys, "social_login:mailbox_code:b", "482913")
         );
+    }
+
+    #[test]
+    fn a_code_hash_needs_the_server_secret() {
+        let challenge = "social_login:mailbox_code:a";
+        let stored = mailbox_code_hash(&nostr_sdk::Keys::generate(), challenge, "482913");
+        assert_ne!(
+            stored,
+            mailbox_code_hash(&nostr_sdk::Keys::generate(), challenge, "482913")
+        );
+        assert_ne!(stored, sha256_hex(&format!("{challenge}:482913")));
     }
 
     async fn body(response: Response) -> serde_json::Value {

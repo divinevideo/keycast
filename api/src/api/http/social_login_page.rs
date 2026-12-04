@@ -173,8 +173,9 @@ const SCRIPT: &str = r#"
             proofInput.inputMode = 'numeric';
             proofInput.placeholder = '6-digit code from your email';
             proofInput.required = true;
-            proofInput.maxLength = 7;
-            proofInput.pattern = '[0-9]{3} ?[0-9]{3}';
+            proofInput.maxLength = 12;
+            // Spacing copied from the mail is fine; the server drops it.
+            proofInput.pattern = '\\s*[0-9]{3}\\s?[0-9]{3}\\s*';
             proofButton.type = 'submit';
             proofButton.textContent = 'Confirm and continue';
             proofForm.append(proofInput, proofButton);
