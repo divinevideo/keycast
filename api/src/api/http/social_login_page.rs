@@ -168,11 +168,13 @@ const SCRIPT: &str = r#"
             const proofInput = document.createElement('input');
             const proofButton = document.createElement('button');
             proofForm.hidden = true;
-            proofInput.setAttribute('aria-label', 'Email confirmation code');
+            proofInput.setAttribute('aria-label', '6-digit code from your email');
             proofInput.autocomplete = 'one-time-code';
-            proofInput.placeholder = 'Email confirmation code';
+            proofInput.inputMode = 'numeric';
+            proofInput.placeholder = '6-digit code from your email';
             proofInput.required = true;
-            proofInput.maxLength = 16;
+            proofInput.maxLength = 7;
+            proofInput.pattern = '[0-9]{3} ?[0-9]{3}';
             proofButton.type = 'submit';
             proofButton.textContent = 'Confirm and continue';
             proofForm.append(proofInput, proofButton);

@@ -295,7 +295,7 @@ impl EmailSender for DevEmailSender {
         if let Ok(mut captured) = self.captured.lock() {
             captured.push(CapturedEmail {
                 to: email.to_string(),
-                subject: "Confirm your social sign-in".into(),
+                subject: social_mailbox_code_subject(code),
                 verification_url: None,
                 reset_url: None,
                 pin: Some(code.to_string()),
@@ -690,12 +690,11 @@ impl EmailSender for SendGridEmailSender {
         email: &str,
         code: &str,
     ) -> Result<(), EmailSendError> {
-        let text = format!("Your Keycast sign-in confirmation code is {code}. Enter it only on the Keycast sign-in screen you started. It expires in five minutes. If you did not start this sign-in, do not share the code.");
         self.send_email(
             email,
-            "Confirm your Keycast sign-in",
-            &html_escape(&text),
-            &text,
+            &social_mailbox_code_subject(code),
+            &social_mailbox_code_html(code),
+            &social_mailbox_code_text(code),
         )
         .await
     }
@@ -979,6 +978,39 @@ fn social_account_linked_subject(provider_name: &str) -> String {
     format!("{provider_name} sign-in was added to your {BRAND_NAME} account")
 }
 
+/// Subject of the Google/Apple sign-in code email. The code leads, so mail apps can offer to
+/// copy or fill it straight from the notification.
+fn social_mailbox_code_subject(code: &str) -> String {
+    format!("{code} is your {BRAND_NAME} sign-in code")
+}
+
+fn social_mailbox_code_html(code: &str) -> String {
+    format!(
+        r#"
+        <html>
+        <body style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h1 style="color: #00B488;">Here's your sign-in code</h1>
+            <p>Enter it in {brand} to finish signing in.</p>
+            <div style="margin: 30px 0;">
+                <span style="display: inline-block; background: #D0FBCB; color: #07241B; border-radius: 8px; padding: 14px 16px 14px 24px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 32px; font-weight: bold; letter-spacing: 8px;">{code}</span>
+            </div>
+            <p style="color: #666; font-size: 14px;">It works for 5 minutes, and only for the sign-in you just started.</p>
+            <p style="color: #666; font-size: 14px; margin-top: 30px;">Didn't try to sign in? Ignore this email and don't share the code with anyone. Your account stays as it is.</p>
+        </body>
+        </html>
+        "#,
+        brand = BRAND_NAME,
+        code = html_escape(code),
+    )
+}
+
+fn social_mailbox_code_text(code: &str) -> String {
+    format!(
+        "Your {brand} sign-in code is {code}.\n\nEnter it in {brand} to finish signing in. It works for 5 minutes, and only for the sign-in you just started.\n\nDidn't try to sign in? Ignore this email and don't share the code with anyone. Your account stays as it is.",
+        brand = BRAND_NAME,
+    )
+}
+
 /// Create the appropriate email sender based on environment
 /// - If SENDGRID_API_KEY is set and non-empty: use SendGrid (production)
 /// - If running in production without SENDGRID_API_KEY and without DISABLE_EMAILS: fail with error
@@ -1143,6 +1175,35 @@ mod tests {
         assert!(!html.to_lowercase().contains("verification code"));
         assert!(!text.to_lowercase().contains("verification code"));
         assert!(html.contains(url));
+    }
+
+    #[test]
+    fn social_mailbox_code_email_leads_with_the_code_and_the_brand() {
+        let subject = social_mailbox_code_subject("482913");
+        let html = social_mailbox_code_html("482913");
+        let text = social_mailbox_code_text("482913");
+        assert!(subject.starts_with("482913 "), "{subject}");
+        assert!(subject.contains(BRAND_NAME));
+        assert!(html.contains(">482913<"), "the code stands on its own");
+        assert!(text.contains("482913"));
+        for body in [&subject, &html, &text] {
+            assert!(!body.contains("Keycast"), "{body}");
+            assert!(body.contains(BRAND_NAME));
+        }
+        assert!(html.contains("5 minutes") && text.contains("5 minutes"));
+    }
+
+    #[tokio::test]
+    async fn dev_sender_captures_the_social_mailbox_code() {
+        let sender = DevEmailSender::new();
+        sender
+            .send_social_mailbox_code("user@example.com", "482913")
+            .await
+            .unwrap();
+        let captured = sender.get_captured_emails();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].pin.as_deref(), Some("482913"));
+        assert_eq!(captured[0].subject, social_mailbox_code_subject("482913"));
     }
 
     #[test]

@@ -59,8 +59,26 @@ const MAX_REPLAY_WINDOW_SECONDS: i64 = 24 * 60 * 60;
 const APPLE_EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 const MAX_APP_VERSION_CHARS: usize = 64;
 const MAILBOX_PROOF_TTL: u64 = 300;
-const CONSUME_MAILBOX_PROOF: &str =
-    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0";
+/// Six digits, like the registration PIN, so the code can be read off one screen and typed on
+/// another. The per-code attempt cap below is what keeps a code this short from being guessed.
+const MAILBOX_CODE_DIGITS: usize = 6;
+/// Wrong entries a code survives. The one that reaches the cap deletes it, so the person has to
+/// start the sign-in again for a new code. Same cap as the registration PIN.
+const MAILBOX_CODE_MAX_ATTEMPTS: u32 = 5;
+/// Replaces whatever an earlier delivery left under the key, including its attempt count.
+const STORE_MAILBOX_PROOF: &str = "redis.call('DEL', KEYS[1]) \
+    redis.call('HSET', KEYS[1], 'hash', ARGV[1]) \
+    redis.call('EXPIRE', KEYS[1], ARGV[2]) \
+    return 1";
+/// Returns 1 and deletes the code on a match. A miss counts against the code, and the miss that
+/// reaches the cap deletes it.
+const CONSUME_MAILBOX_PROOF: &str = "local stored = redis.call('HGET', KEYS[1], 'hash') \
+    if not stored then return 0 end \
+    if stored == ARGV[1] then redis.call('DEL', KEYS[1]) return 1 end \
+    if redis.call('HINCRBY', KEYS[1], 'misses', 1) >= tonumber(ARGV[2]) then \
+        redis.call('DEL', KEYS[1]) \
+    end \
+    return 0";
 
 /// Not `Debug`: it carries the ID token and Apple's one-time code, which must never be logged.
 #[derive(Deserialize)]
@@ -768,8 +786,9 @@ async fn admit_and_resolve(
     };
 
     // The email code is valid only for the original verified token and OAuth request.
+    // A new key name: codes stored under the old one were 16 hex characters in a plain string.
     let challenge_key = format!(
-        "social_login:mailbox:{}",
+        "social_login:mailbox_code:{}",
         sha256_hex(
             &serde_json::json!([
                 tenant_id,
@@ -781,13 +800,17 @@ async fn admit_and_resolve(
         )
     );
     let mailbox_proved = if let Some(code) = proof.code {
-        let code = code.trim();
-        let consumed = if code.len() == 16 && code.bytes().all(|c| c.is_ascii_hexdigit()) {
+        // People copy "482 913" or "482913 " from a mail; spacing is not part of the code.
+        let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+        let consumed = if is_mailbox_code(&code) {
             redis
                 .invoke_script::<i64>(
                     CONSUME_MAILBOX_PROOF,
                     std::slice::from_ref(&challenge_key),
-                    &[sha256_hex(&code.to_ascii_lowercase())],
+                    &[
+                        mailbox_code_hash(&challenge_key, &code),
+                        MAILBOX_CODE_MAX_ATTEMPTS.to_string(),
+                    ],
                 )
                 .await
         } else {
@@ -857,6 +880,23 @@ async fn admit_and_resolve(
     Ok(resolution)
 }
 
+fn new_mailbox_code() -> String {
+    format!(
+        "{:0width$}",
+        rand::thread_rng().gen_range(0..10u32.pow(MAILBOX_CODE_DIGITS as u32)),
+        width = MAILBOX_CODE_DIGITS
+    )
+}
+
+fn is_mailbox_code(code: &str) -> bool {
+    code.len() == MAILBOX_CODE_DIGITS && code.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// Bound to the challenge key, so one stored hash says nothing about a code for another sign-in.
+fn mailbox_code_hash(challenge_key: &str, code: &str) -> String {
+    sha256_hex(&format!("{challenge_key}:{code}"))
+}
+
 async fn deliver_mailbox_code(
     redis: &crate::PrefixedRedis,
     audit: &mut Audit<'_>,
@@ -883,9 +923,13 @@ async fn deliver_mailbox_code(
                 .await
         }
     };
-    let code = format!("{:016x}", rand::random::<u64>());
+    let code = new_mailbox_code();
     let sent = if redis
-        .setex(key, MAILBOX_PROOF_TTL, &sha256_hex(&code))
+        .invoke_script::<i64>(
+            STORE_MAILBOX_PROOF,
+            &[key.to_string()],
+            &[mailbox_code_hash(key, &code), MAILBOX_PROOF_TTL.to_string()],
+        )
         .await
         .is_ok()
     {
@@ -1440,6 +1484,37 @@ async fn store_apple_refresh_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_codes_are_six_digits() {
+        for _ in 0..1_000 {
+            let code = new_mailbox_code();
+            assert!(is_mailbox_code(&code), "{code}");
+        }
+    }
+
+    #[test]
+    fn only_six_digits_count_as_a_mailbox_code() {
+        assert!(is_mailbox_code("000000"));
+        assert!(is_mailbox_code("482913"));
+        assert!(!is_mailbox_code("48291"));
+        assert!(!is_mailbox_code("4829130"));
+        assert!(!is_mailbox_code("48291a"));
+        assert!(!is_mailbox_code("eb4182aac6de0d35"));
+        assert!(!is_mailbox_code("４８２９１３"));
+    }
+
+    #[test]
+    fn a_code_hash_depends_on_the_sign_in_it_belongs_to() {
+        assert_eq!(
+            mailbox_code_hash("social_login:mailbox_code:a", "482913"),
+            mailbox_code_hash("social_login:mailbox_code:a", "482913")
+        );
+        assert_ne!(
+            mailbox_code_hash("social_login:mailbox_code:a", "482913"),
+            mailbox_code_hash("social_login:mailbox_code:b", "482913")
+        );
+    }
 
     async fn body(response: Response) -> serde_json::Value {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

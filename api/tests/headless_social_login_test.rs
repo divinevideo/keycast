@@ -709,6 +709,89 @@ async fn apple_third_party_email_links_after_keycast_mailbox_proof() {
     ctx.cleanup().await;
 }
 
+/// Starts an Apple sign-in that needs the emailed code and returns the request, the code and the
+/// Apple subject the attempt limiter counts against.
+async fn start_mailbox_proof(ctx: &Context) -> (serde_json::Value, String, String, String) {
+    let email = format!("{}@example.com", unique("apple"));
+    let existing = insert_password_user(&ctx.pool, &email, true).await;
+    ctx.track(&existing);
+    let nonce = unique("nonce");
+    let subject = unique("apple-sub");
+    let token = TokenSpec::apple(&subject, &email, &nonce).sign();
+    let mut req = request("apple", &token, &nonce);
+    req["mailbox_proof"] = true.into();
+    let (status, body) = ctx.post(req.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "MAILBOX_CODE_SENT");
+    let code = ctx
+        .email_sender
+        .get_captured_emails()
+        .into_iter()
+        .find_map(|message| (message.to == email).then_some(message.pin).flatten())
+        .unwrap();
+    (req, code, subject, existing)
+}
+
+/// Enters a wrong code, then clears the sign-in delay so the next entry reaches the code check
+/// instead of the limiter.
+async fn enter_wrong_mailbox_code(
+    ctx: &Context,
+    req: &serde_json::Value,
+    code: &str,
+    subject: &str,
+) {
+    let wrong = if code == "000000" { "111111" } else { "000000" };
+    let mut wrong_req = req.clone();
+    wrong_req["mailbox_code"] = wrong.into();
+    let (status, body) = ctx.post(wrong_req).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "INVALID_MAILBOX_CODE");
+    let redis = ctx.auth_state.state.redis.clone().expect("test Redis");
+    keycast_api::login_attempt_limiter::LoginAttemptLimiter::new(redis)
+        .reset(1, &format!("social:apple:{subject}"))
+        .await
+        .expect("reset the sign-in delay");
+}
+
+#[tokio::test]
+async fn mailbox_code_is_six_digits_and_survives_four_wrong_entries() {
+    let ctx = context().await;
+    let (req, code, subject, existing) = start_mailbox_proof(&ctx).await;
+    assert_eq!(code.len(), 6, "{code}");
+    assert!(code.bytes().all(|c| c.is_ascii_digit()), "{code}");
+
+    for _ in 0..4 {
+        enter_wrong_mailbox_code(&ctx, &req, &code, &subject).await;
+    }
+    let mut right = req.clone();
+    // Copied with a space in the middle, as people do from a mail.
+    right["mailbox_code"] = format!(" {} {} ", &code[..3], &code[3..]).into();
+    let (status, body) = ctx.post(right).await;
+
+    ctx.cleanup().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pubkey"], existing.as_str());
+}
+
+#[tokio::test]
+async fn mailbox_code_ends_after_five_wrong_entries() {
+    let ctx = context().await;
+    let (req, code, subject, existing) = start_mailbox_proof(&ctx).await;
+
+    for _ in 0..5 {
+        enter_wrong_mailbox_code(&ctx, &req, &code, &subject).await;
+    }
+    let mut right = req.clone();
+    right["mailbox_code"] = code.into();
+    let (status, body) = ctx.post(right).await;
+
+    let identities = identity_count(&ctx.pool, &existing).await;
+    ctx.cleanup().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "INVALID_MAILBOX_CODE");
+    assert_eq!(identities, 0);
+}
+
 #[tokio::test]
 async fn google_address_on_another_domain_needs_a_manual_link() {
     let ctx = context().await;

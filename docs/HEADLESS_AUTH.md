@@ -123,9 +123,11 @@ How the account is found:
 
 Native clients that can prompt for confirmation send `mailbox_proof: true`. On `409 MAILBOX_CODE_SENT`,
 prompt for the code and repeat the original request with `mailbox_code` added. Keep the same provider
-token, nonce and OAuth request parameters. The code is single-use and expires after five minutes or
-when the provider token stops being accepted, whichever comes first. If the token or code expires,
-start a new sign-in. Clients without the prompt receive `409 ACCOUNT_LINK_REQUIRED` rather than
+token, nonce and OAuth request parameters. The code is six digits; whitespace in the submitted value
+is ignored. It is single-use and expires after five minutes or when the provider token stops being
+accepted, whichever comes first. Five wrong entries also end it, and each one counts against the
+provider account's sign-in attempts. A wrong entry answers `403 INVALID_MAILBOX_CODE`, including
+the one that ends the code. If the token or code expires, start a new sign-in. Clients without the prompt receive `409 ACCOUNT_LINK_REQUIRED` rather than
 silently bypassing the inbox check. The hosted login page presents the code prompt directly.
 
 An account created this way has no password. Password-protected operations (export key, change
