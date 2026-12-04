@@ -216,7 +216,24 @@ impl SocialLoginSettings {
             non_empty(lookup("APPLE_ANDROID_SERVICES_ID")),
             non_empty(lookup("APPLE_ANDROID_REDIRECT_URI")),
             comma_list(lookup("APPLE_ANDROID_PACKAGES")),
-        );
+        )
+        .filter(|android| {
+            // A shared ID would let login-page tokens into the apps, or send native codes to the
+            // Android return URL for their exchange.
+            // Compared with the declared login-page ID, even when its return URL left it off.
+            let shared = non_empty(lookup("APPLE_SERVICES_ID"))
+                .is_some_and(|services_id| services_id == android.services_id)
+                || apple
+                    .as_ref()
+                    .is_some_and(|apple| apple.audiences.contains(&android.services_id));
+            if shared {
+                tracing::warn!(
+                    "APPLE_ANDROID_SERVICES_ID must differ from APPLE_SERVICES_ID and \
+                     APPLE_CLIENT_IDS; Sign in with Apple on Android stays off"
+                );
+            }
+            !shared
+        });
 
         let team_id = non_empty(lookup("APPLE_TEAM_ID"));
         let key_id = non_empty(lookup("APPLE_KEY_ID"));
@@ -1301,6 +1318,42 @@ mod tests {
         let verifier = SocialIdentityVerifier::new(settings, Arc::new(HttpJwksFetcher::new()));
         assert!(verifier.is_configured(SocialProvider::Apple, SignInChannel::App));
         assert!(!verifier.is_configured(SocialProvider::Apple, SignInChannel::Web));
+    }
+
+    #[test]
+    fn apple_on_android_stays_off_when_its_services_id_is_shared() {
+        for (name, value) in [
+            ("APPLE_SERVICES_ID", "co.example.android"),
+            ("APPLE_CLIENT_IDS", "co.example.app,co.example.android"),
+        ] {
+            let mut values = android_values();
+            values.extend([
+                (name, value),
+                (
+                    "APPLE_WEB_REDIRECT_URI",
+                    "https://login.example/api/oauth/authorize",
+                ),
+            ]);
+            let settings = SocialLoginSettings::from_lookup(lookup(&values));
+            assert!(settings.apple_android.is_none(), "{name}");
+            if name == "APPLE_SERVICES_ID" {
+                assert!(settings.apple_web.is_some());
+            } else {
+                assert!(settings.apple.is_some());
+            }
+        }
+
+        // The login page is off without a valid return URL, but its declared ID is still its own.
+        for redirect_uri in [None, Some("/api/oauth/authorize")] {
+            let mut values = android_values();
+            values.push(("APPLE_SERVICES_ID", "co.example.android"));
+            if let Some(redirect_uri) = redirect_uri {
+                values.push(("APPLE_WEB_REDIRECT_URI", redirect_uri));
+            }
+            let settings = SocialLoginSettings::from_lookup(lookup(&values));
+            assert!(settings.apple_web.is_none(), "{redirect_uri:?}");
+            assert!(settings.apple_android.is_none(), "{redirect_uri:?}");
+        }
     }
 
     #[test]

@@ -1113,7 +1113,8 @@ pub struct AppleAndroidCallback {
 /// Apple posts the result here. Keycast verifies nothing at this point: it redirects to an
 /// `intent://` link that opens the app named in `state`, and the app sends the token to
 /// `POST /api/headless/social-login` with its nonce, like any app. `state` must be a configured
-/// package, so the token only goes to Divine's own app.
+/// package. That limits which package receives the token, not which app: the intent names no
+/// signing certificate, and `state` does not prove who started the sign-in.
 pub async fn apple_android_callback(
     Extension(providers): Extension<Arc<SocialLoginProviders>>,
     form: Result<Form<AppleAndroidCallback>, FormRejection>,
@@ -1159,7 +1160,7 @@ const APPLE_ANDROID_RETRY_MESSAGE: &str =
     "This sign-in did not come from the Divine app. Go back to the app and try again.";
 
 /// The link `sign_in_with_apple`'s Android callback activity answers: Apple's fields as the
-/// query, and the package so no other app can claim it.
+/// query, and the configured package so Android hands it to no other package name.
 fn apple_android_intent(package: &str, callback: &AppleAndroidCallback) -> String {
     let query = [
         ("code", &callback.code),
