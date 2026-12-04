@@ -314,6 +314,14 @@ pub fn api_routes(
             "/headless/social-login",
             post(social_login::headless_social_login),
         )
+        // Apple's return URL for the Android app: a form post from appleid.apple.com that is
+        // redirected to the app.
+        .route(
+            "/headless/social-login/apple/callback",
+            post(social_login::apple_android_callback).layer(axum::extract::DefaultBodyLimit::max(
+                social_login::APPLE_ANDROID_CALLBACK_BODY_LIMIT,
+            )),
+        )
         .layer(axum::Extension(social_providers))
         .layer(axum::Extension(email_delivery.clone()))
         .with_state(auth_state.clone());

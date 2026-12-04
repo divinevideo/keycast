@@ -87,6 +87,22 @@ pub struct AppleWebSettings {
     pub redirect_uri: String,
 }
 
+/// Apple in the Android app, through Apple's web flow in a Custom Tab.
+///
+/// Android has no native Sign in with Apple. The app opens Apple's authorize page for a Services
+/// ID of its own, Apple posts the result to Keycast's return URL, and Keycast hands it to the app
+/// through an `intent://` link. The token's `aud` is this Services ID, so it is told apart from
+/// the login page's Services ID and accepted only by `POST /api/headless/social-login`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppleAndroidSettings {
+    pub services_id: String,
+    /// Return URL registered for the Services ID; the code exchange must repeat it.
+    pub redirect_uri: String,
+    /// Android packages Keycast hands Apple's answer to. Only the app's own Play package belongs
+    /// in production: whatever app is installed under a listed package receives the token.
+    pub packages: Vec<String>,
+}
+
 /// Where an ID token was obtained, which decides the audiences it may carry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignInChannel {
@@ -128,13 +144,17 @@ pub struct SocialLoginSettings {
     pub google_web: Option<GoogleWebSettings>,
     /// The hosted login page.
     pub apple_web: Option<AppleWebSettings>,
+    /// The Android app.
+    pub apple_android: Option<AppleAndroidSettings>,
     pub apple_signing_key: Option<AppleSigningKey>,
 }
 
 impl SocialLoginSettings {
     /// Read `GOOGLE_CLIENT_IDS`, `GOOGLE_AUTHORIZED_PARTIES`, `APPLE_CLIENT_IDS` (native apps),
     /// `GOOGLE_WEB_CLIENT_ID`, `APPLE_SERVICES_ID`, `APPLE_WEB_REDIRECT_URI` (hosted login page),
-    /// and `APPLE_TEAM_ID`, `APPLE_KEY_ID` and `APPLE_PRIVATE_KEY` (Apple code exchange).
+    /// `APPLE_ANDROID_SERVICES_ID`, `APPLE_ANDROID_REDIRECT_URI`, `APPLE_ANDROID_PACKAGES` (Apple in
+    /// the Android app), and `APPLE_TEAM_ID`, `APPLE_KEY_ID` and `APPLE_PRIVATE_KEY` (Apple code
+    /// exchange).
     pub fn from_env() -> Self {
         Self::from_lookup(|name| std::env::var(name).ok())
     }
@@ -192,6 +212,12 @@ impl SocialLoginSettings {
             }
         };
 
+        let apple_android = apple_android_settings(
+            non_empty(lookup("APPLE_ANDROID_SERVICES_ID")),
+            non_empty(lookup("APPLE_ANDROID_REDIRECT_URI")),
+            comma_list(lookup("APPLE_ANDROID_PACKAGES")),
+        );
+
         let team_id = non_empty(lookup("APPLE_TEAM_ID"));
         let key_id = non_empty(lookup("APPLE_KEY_ID"));
         let private_key = non_empty(lookup("APPLE_PRIVATE_KEY"));
@@ -217,9 +243,63 @@ impl SocialLoginSettings {
             apple,
             google_web,
             apple_web,
+            apple_android,
             apple_signing_key,
         }
     }
+}
+
+fn apple_android_settings(
+    services_id: Option<String>,
+    redirect_uri: Option<String>,
+    packages: Vec<String>,
+) -> Option<AppleAndroidSettings> {
+    let (services_id, redirect_uri) = match (services_id, redirect_uri, packages.is_empty()) {
+        (None, None, true) => return None,
+        (Some(services_id), Some(redirect_uri), false) => (services_id, redirect_uri),
+        _ => {
+            tracing::warn!(
+                "Sign in with Apple on Android needs APPLE_ANDROID_SERVICES_ID, \
+                 APPLE_ANDROID_REDIRECT_URI and APPLE_ANDROID_PACKAGES; it stays off"
+            );
+            return None;
+        }
+    };
+    if !is_web_redirect_uri(&redirect_uri) {
+        tracing::warn!(
+            "APPLE_ANDROID_REDIRECT_URI must be an absolute http(s) URL; \
+             Sign in with Apple on Android stays off"
+        );
+        return None;
+    }
+    // The package goes into the intent link Keycast redirects to, so it must be a plain name.
+    if let Some(invalid) = packages.iter().find(|name| !is_android_package(name)) {
+        tracing::warn!(
+            package = invalid.as_str(),
+            "APPLE_ANDROID_PACKAGES holds a value that is not an Android package name; \
+             Sign in with Apple on Android stays off"
+        );
+        return None;
+    }
+    Some(AppleAndroidSettings {
+        services_id,
+        redirect_uri,
+        packages,
+    })
+}
+
+/// An Android application ID: two or more dot-separated segments, each a letter followed by
+/// letters, digits or underscores.
+fn is_android_package(value: &str) -> bool {
+    let segments: Vec<&str> = value.split('.').collect();
+    segments.len() >= 2
+        && segments.iter().all(|segment| {
+            let mut chars = segment.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 fn is_web_redirect_uri(value: &str) -> bool {
@@ -578,9 +658,24 @@ impl SocialIdentityVerifier {
                 }
             }
             (SocialProvider::Apple, SignInChannel::App) => {
-                let apple = self.settings.apple.as_ref().ok_or(not_configured)?;
+                // iOS signs in natively for a bundle ID, Android on the web for its Services ID.
+                let mut audiences: HashSet<String> = self
+                    .settings
+                    .apple
+                    .iter()
+                    .flat_map(|apple| apple.audiences.iter().cloned())
+                    .collect();
+                audiences.extend(
+                    self.settings
+                        .apple_android
+                        .iter()
+                        .map(|android| android.services_id.clone()),
+                );
+                if audiences.is_empty() {
+                    return Err(not_configured);
+                }
                 AudienceRule {
-                    audiences: apple.audiences.iter().cloned().collect(),
+                    audiences,
                     party: PartyRule::Ignored,
                 }
             }
@@ -1063,6 +1158,7 @@ impl SocialLoginProviders {
             apple = settings.apple.is_some(),
             google_web = settings.google_web.is_some(),
             apple_web = settings.apple_web.is_some(),
+            apple_android = settings.apple_android.is_some(),
             apple_code_exchange = apple_tokens.is_some(),
             "Social login providers configured"
         );
@@ -1139,7 +1235,103 @@ mod tests {
         assert!(settings.apple.is_none());
         assert!(settings.google_web.is_none());
         assert!(settings.apple_web.is_none());
+        assert!(settings.apple_android.is_none());
         assert!(settings.apple_signing_key.is_none());
+    }
+
+    const ANDROID_RETURN_URL: &str =
+        "https://login.example/api/headless/social-login/apple/callback";
+
+    fn android_values() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("APPLE_ANDROID_SERVICES_ID", "co.example.android"),
+            ("APPLE_ANDROID_REDIRECT_URI", ANDROID_RETURN_URL),
+            (
+                "APPLE_ANDROID_PACKAGES",
+                " co.example.app , co.example.app.debug_1 ",
+            ),
+        ]
+    }
+
+    #[test]
+    fn android_apple_tokens_are_accepted_by_the_app_endpoint_only() {
+        let mut values = android_values();
+        values.extend([
+            ("APPLE_CLIENT_IDS", "co.example.app"),
+            ("APPLE_SERVICES_ID", "co.example.web"),
+            (
+                "APPLE_WEB_REDIRECT_URI",
+                "https://login.example/api/oauth/authorize",
+            ),
+        ]);
+        let settings = SocialLoginSettings::from_lookup(lookup(&values));
+        assert_eq!(
+            settings.apple_android,
+            Some(AppleAndroidSettings {
+                services_id: "co.example.android".to_string(),
+                redirect_uri: ANDROID_RETURN_URL.to_string(),
+                packages: vec![
+                    "co.example.app".to_string(),
+                    "co.example.app.debug_1".to_string()
+                ],
+            })
+        );
+
+        let verifier = SocialIdentityVerifier::new(settings, Arc::new(HttpJwksFetcher::new()));
+        let app = verifier
+            .audience_rule(SocialProvider::Apple, SignInChannel::App)
+            .unwrap();
+        assert_eq!(
+            app.audiences,
+            HashSet::from([
+                "co.example.app".to_string(),
+                "co.example.android".to_string()
+            ])
+        );
+        let web = verifier
+            .audience_rule(SocialProvider::Apple, SignInChannel::Web)
+            .unwrap();
+        assert_eq!(web.audiences, HashSet::from(["co.example.web".to_string()]));
+    }
+
+    #[test]
+    fn android_alone_makes_apple_available_to_the_apps() {
+        let settings = SocialLoginSettings::from_lookup(lookup(&android_values()));
+        assert!(settings.apple.is_none());
+        let verifier = SocialIdentityVerifier::new(settings, Arc::new(HttpJwksFetcher::new()));
+        assert!(verifier.is_configured(SocialProvider::Apple, SignInChannel::App));
+        assert!(!verifier.is_configured(SocialProvider::Apple, SignInChannel::Web));
+    }
+
+    #[test]
+    fn apple_on_android_needs_every_part_and_plain_package_names() {
+        let without = |name: &str| -> Vec<(&'static str, &'static str)> {
+            android_values()
+                .into_iter()
+                .filter(|(key, _)| *key != name)
+                .collect()
+        };
+        let with = |name: &'static str, value: &'static str| {
+            let mut values = without(name);
+            values.push((name, value));
+            values
+        };
+        for values in [
+            without("APPLE_ANDROID_SERVICES_ID"),
+            without("APPLE_ANDROID_REDIRECT_URI"),
+            without("APPLE_ANDROID_PACKAGES"),
+            with(
+                "APPLE_ANDROID_REDIRECT_URI",
+                "/api/headless/social-login/apple/callback",
+            ),
+            with("APPLE_ANDROID_PACKAGES", "co.example.app,app"),
+            with("APPLE_ANDROID_PACKAGES", "co.example.app;scheme=https"),
+            with("APPLE_ANDROID_PACKAGES", "co.1example.app"),
+            with("APPLE_ANDROID_PACKAGES", "co..app"),
+        ] {
+            let settings = SocialLoginSettings::from_lookup(lookup(&values));
+            assert!(settings.apple_android.is_none(), "{values:?}");
+        }
     }
 
     #[test]

@@ -2,10 +2,16 @@
 // ABOUTME: Verifies a provider ID token, signs in, links or creates the account, then issues a code or a session
 
 use axum::{
-    extract::{rejection::JsonRejection, State},
-    http::{header::SET_COOKIE, HeaderMap, StatusCode},
+    extract::{
+        rejection::{FormRejection, JsonRejection},
+        State,
+    },
+    http::{
+        header::{CACHE_CONTROL, CONTENT_TYPE, LOCATION, REFERRER_POLICY, SET_COOKIE},
+        HeaderMap, StatusCode,
+    },
     response::{AppendHeaders, IntoResponse, Response},
-    Extension, Json,
+    Extension, Form, Json,
 };
 use chrono::{Duration, Utc};
 use keycast_core::metrics::METRICS;
@@ -32,12 +38,16 @@ use crate::replay_reservation::{
     reservation_ttl_seconds, reserve_shared, SharedReservationOutcome,
 };
 use crate::social_identity::{
-    sha256_hex, AppleWebSettings, SignInChannel, SocialLoginProviders, SocialTokenError,
-    VerifiedIdToken, CLOCK_SKEW_SECONDS, MAX_AUTHORIZATION_CODE_BYTES,
+    sha256_hex, AppleWebSettings, SignInChannel, SocialLoginProviders, SocialLoginSettings,
+    SocialTokenError, VerifiedIdToken, CLOCK_SKEW_SECONDS, MAX_AUTHORIZATION_CODE_BYTES,
 };
 
 pub const SOCIAL_LOGIN_ENDPOINT: &str = "/api/headless/social-login";
 pub const WEB_SOCIAL_LOGIN_ENDPOINT: &str = "/api/oauth/social-login";
+/// Return URL of the Android app's Apple Services ID.
+pub const APPLE_ANDROID_CALLBACK_ENDPOINT: &str = "/api/headless/social-login/apple/callback";
+/// Apple posts an ID token, a code, `state`, and on the first sign-in the person's name.
+pub const APPLE_ANDROID_CALLBACK_BODY_LIMIT: usize = 16 * 1024;
 /// Cookie holding the raw nonce of the hosted login page. The page only sees its SHA-256.
 pub const SOCIAL_NONCE_COOKIE: &str = "keycast_social_nonce";
 /// Covers the login page (`/api/oauth/authorize`) and `/api/oauth/social-login`.
@@ -1003,16 +1013,11 @@ async fn complete_sign_in(
     }
     if provider == SocialProvider::Apple {
         if let Some(authorization_code) = apple_authorization_code {
-            // Codes Sign in with Apple JS issued must be exchanged with the page's return URL.
-            let redirect_uri = match audit.channel {
-                SignInChannel::App => None,
-                SignInChannel::Web => providers
-                    .verifier
-                    .settings()
-                    .apple_web
-                    .as_ref()
-                    .map(|apple| apple.redirect_uri.as_str()),
-            };
+            let redirect_uri = apple_exchange_redirect_uri(
+                providers.verifier.settings(),
+                audit.channel,
+                &verified.audience,
+            );
             let stored = store_apple_refresh_token(
                 providers,
                 &auth_state.state,
@@ -1061,6 +1066,129 @@ async fn complete_sign_in(
         success = true,
         "Social login successful"
     );
+}
+
+/// The return URL Apple issued a code for, which its exchange must repeat. Native codes have none;
+/// Sign in with Apple JS used the login page's, and the Android app's web flow Keycast's.
+fn apple_exchange_redirect_uri<'a>(
+    settings: &'a SocialLoginSettings,
+    channel: SignInChannel,
+    audience: &str,
+) -> Option<&'a str> {
+    match channel {
+        SignInChannel::Web => settings
+            .apple_web
+            .as_ref()
+            .map(|apple| apple.redirect_uri.as_str()),
+        SignInChannel::App => settings
+            .apple_android
+            .as_ref()
+            .filter(|android| android.services_id == audience)
+            .map(|android| android.redirect_uri.as_str()),
+    }
+}
+
+/// What Apple posts to the Android return URL (`response_mode=form_post`). Not `Debug`: it
+/// carries the ID token and Apple's one-time code, which must never be logged.
+#[derive(Deserialize)]
+pub struct AppleAndroidCallback {
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub id_token: Option<String>,
+    /// The Android package that started the sign-in.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// JSON with the person's name and email, sent on the first sign-in only.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// `user_cancelled_authorize` when the person cancelled.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// `POST /api/headless/social-login/apple/callback`: Apple's return URL for the Android app.
+///
+/// Android has no native Sign in with Apple, so the app opens Apple's page in a Custom Tab and
+/// Apple posts the result here. Keycast verifies nothing at this point: it redirects to an
+/// `intent://` link that opens the app named in `state`, and the app sends the token to
+/// `POST /api/headless/social-login` with its nonce, like any app. `state` must be a configured
+/// package, so the token only goes to Divine's own app.
+pub async fn apple_android_callback(
+    Extension(providers): Extension<Arc<SocialLoginProviders>>,
+    form: Result<Form<AppleAndroidCallback>, FormRejection>,
+) -> Response {
+    let Some(android) = providers.verifier.settings().apple_android.as_ref() else {
+        return plain_page(
+            StatusCode::NOT_FOUND,
+            "Sign in with Apple is not available here.",
+        );
+    };
+    let callback = match form {
+        Ok(Form(callback)) => callback,
+        Err(_) => {
+            tracing::warn!("Apple's answer for the Android app could not be read");
+            return plain_page(StatusCode::BAD_REQUEST, APPLE_ANDROID_RETRY_MESSAGE);
+        }
+    };
+    let Some(package) = callback
+        .state
+        .as_deref()
+        .filter(|state| android.packages.iter().any(|package| package == state))
+    else {
+        tracing::warn!("Apple's answer for the Android app names no configured package");
+        return plain_page(StatusCode::BAD_REQUEST, APPLE_ANDROID_RETRY_MESSAGE);
+    };
+    tracing::info!(
+        package,
+        cancelled = callback.error.is_some(),
+        "Apple sign-in handed back to the Android app"
+    );
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [
+            (LOCATION, apple_android_intent(package, &callback)),
+            (CACHE_CONTROL, "no-store".to_string()),
+            (REFERRER_POLICY, "no-referrer".to_string()),
+        ],
+    )
+        .into_response()
+}
+
+const APPLE_ANDROID_RETRY_MESSAGE: &str =
+    "This sign-in did not come from the Divine app. Go back to the app and try again.";
+
+/// The link `sign_in_with_apple`'s Android callback activity answers: Apple's fields as the
+/// query, and the package so no other app can claim it.
+fn apple_android_intent(package: &str, callback: &AppleAndroidCallback) -> String {
+    let query = [
+        ("code", &callback.code),
+        ("id_token", &callback.id_token),
+        ("state", &callback.state),
+        ("user", &callback.user),
+        ("error", &callback.error),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| {
+        value
+            .as_deref()
+            .map(|value| format!("{name}={}", urlencoding::encode(value)))
+    })
+    .collect::<Vec<_>>()
+    .join("&");
+    format!("intent://callback?{query}#Intent;package={package};scheme=signinwithapple;end")
+}
+
+fn plain_page(status: StatusCode, message: &'static str) -> Response {
+    (
+        status,
+        [
+            (CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        message,
+    )
+        .into_response()
 }
 
 /// Check the OAuth parameters before touching the provider token. Returns the redirect origin.
@@ -1612,5 +1740,197 @@ mod tests {
     fn rate_limit_carries_retry_after() {
         let response = SocialLoginHttpError::TooManyRequests { retry_after: 7 }.into_response();
         assert_eq!(response.headers()["Retry-After"], "7");
+    }
+
+    const ANDROID_PACKAGE: &str = "co.example.app";
+
+    fn settings_with_android() -> SocialLoginSettings {
+        SocialLoginSettings {
+            apple_web: Some(AppleWebSettings {
+                services_id: "co.example.login".to_string(),
+                redirect_uri: "https://login.example/api/oauth/authorize".to_string(),
+            }),
+            apple_android: Some(crate::social_identity::AppleAndroidSettings {
+                services_id: "co.example.android".to_string(),
+                redirect_uri: format!("https://login.example{APPLE_ANDROID_CALLBACK_ENDPOINT}"),
+                packages: vec![ANDROID_PACKAGE.to_string()],
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn apple_codes_are_exchanged_with_the_return_url_they_were_issued_for() {
+        let settings = settings_with_android();
+        assert_eq!(
+            apple_exchange_redirect_uri(&settings, SignInChannel::App, "co.example.app"),
+            None,
+            "native iOS codes carry no return URL"
+        );
+        assert_eq!(
+            apple_exchange_redirect_uri(&settings, SignInChannel::App, "co.example.android"),
+            Some("https://login.example/api/headless/social-login/apple/callback")
+        );
+        assert_eq!(
+            apple_exchange_redirect_uri(&settings, SignInChannel::Web, "co.example.login"),
+            Some("https://login.example/api/oauth/authorize")
+        );
+    }
+
+    async fn post_callback(
+        settings: SocialLoginSettings,
+        content_type: &str,
+        body: String,
+    ) -> Response {
+        use tower::ServiceExt;
+        let providers = Arc::new(SocialLoginProviders::new(
+            crate::social_identity::SocialIdentityVerifier::new(
+                settings,
+                Arc::new(crate::social_identity::HttpJwksFetcher::new()),
+            ),
+            None,
+        ));
+        axum::Router::new()
+            .route(
+                APPLE_ANDROID_CALLBACK_ENDPOINT,
+                axum::routing::post(apple_android_callback),
+            )
+            .layer(Extension(providers))
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(APPLE_ANDROID_CALLBACK_ENDPOINT)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(axum::body::Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    fn form(fields: &[(&str, &str)]) -> String {
+        fields
+            .iter()
+            .map(|(name, value)| format!("{name}={}", urlencoding::encode(value)))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    const FORM: &str = "application/x-www-form-urlencoded";
+
+    /// The query the app receives, decoded, and the intent's trailer.
+    fn intent_parts(response: &Response) -> (Vec<(String, String)>, String) {
+        let location = response.headers()[LOCATION].to_str().unwrap();
+        let rest = location
+            .strip_prefix("intent://callback?")
+            .unwrap_or_else(|| panic!("not an intent link: {location}"));
+        let (query, trailer) = rest.split_once('#').unwrap();
+        let pairs = query
+            .split('&')
+            .map(|pair| {
+                let (name, value) = pair.split_once('=').unwrap();
+                (
+                    name.to_string(),
+                    urlencoding::decode(value).unwrap().into_owned(),
+                )
+            })
+            .collect();
+        (pairs, trailer.to_string())
+    }
+
+    #[tokio::test]
+    async fn apples_answer_is_handed_to_the_app_that_started_the_sign_in() {
+        let user =
+            r#"{"name":{"firstName":"Ada","lastName":"Lovelace"},"email":"a+b@example.com"}"#;
+        let response = post_callback(
+            settings_with_android(),
+            FORM,
+            form(&[
+                ("state", ANDROID_PACKAGE),
+                ("code", "c0de.with-dots"),
+                ("id_token", "header.payload.signature"),
+                ("user", user),
+            ]),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(response.headers()[CACHE_CONTROL], "no-store");
+        assert_eq!(response.headers()[REFERRER_POLICY], "no-referrer");
+        let (pairs, trailer) = intent_parts(&response);
+        assert_eq!(
+            pairs,
+            [
+                ("code", "c0de.with-dots"),
+                ("id_token", "header.payload.signature"),
+                ("state", ANDROID_PACKAGE),
+                ("user", user),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+        assert_eq!(
+            trailer,
+            "Intent;package=co.example.app;scheme=signinwithapple;end"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_sign_in_reaches_the_app_too() {
+        let response = post_callback(
+            settings_with_android(),
+            FORM,
+            form(&[
+                ("error", "user_cancelled_authorize"),
+                ("state", ANDROID_PACKAGE),
+            ]),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        let (pairs, _) = intent_parts(&response);
+        assert!(pairs.contains(&("error".to_string(), "user_cancelled_authorize".to_string())));
+    }
+
+    #[tokio::test]
+    async fn an_answer_for_another_app_is_not_redirected() {
+        for state in [
+            Some("com.example.other"),
+            Some("co.example.app;scheme=https;end"),
+            Some(""),
+            None,
+        ] {
+            let mut fields = vec![("code", "code"), ("id_token", "token")];
+            if let Some(state) = state {
+                fields.push(("state", state));
+            }
+            let response = post_callback(settings_with_android(), FORM, form(&fields)).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{state:?}");
+            assert!(response.headers().get(LOCATION).is_none(), "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_callback_needs_a_form_and_the_android_settings() {
+        let response = post_callback(
+            settings_with_android(),
+            "application/json",
+            format!(r#"{{"state":"{ANDROID_PACKAGE}"}}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.headers().get(LOCATION).is_none());
+
+        let without_android = SocialLoginSettings {
+            apple_android: None,
+            ..settings_with_android()
+        };
+        let response = post_callback(
+            without_android,
+            FORM,
+            form(&[("state", ANDROID_PACKAGE), ("code", "code")]),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get(LOCATION).is_none());
     }
 }

@@ -407,6 +407,9 @@ and enable them together in a separately authorized deployment. Merging this cod
 | `GOOGLE_WEB_CLIENT_ID` | plain | Login page: the Google web client ID that renders the button, the accepted `aud` (and `azp`). Usually the same value as `GOOGLE_CLIENT_IDS` |
 | `APPLE_SERVICES_ID` | plain | Login page: the Sign in with Apple Services ID, the accepted `aud` |
 | `APPLE_WEB_REDIRECT_URI` | plain | Login page: the Return URL registered for the Services ID, e.g. `https://login.divine.video/api/oauth/authorize`. Apple on the login page stays off unless both Apple web variables are set |
+| `APPLE_ANDROID_SERVICES_ID` | plain | Android app: its own Sign in with Apple Services ID, accepted as `aud` by `POST /api/headless/social-login` only |
+| `APPLE_ANDROID_REDIRECT_URI` | plain | Android app: the Return URL registered for that Services ID, `https://<login domain>/api/headless/social-login/apple/callback` |
+| `APPLE_ANDROID_PACKAGES` | plain | Android app: comma-separated packages the return URL may open, normally only the Play package (`co.openvine.app`). Apple on Android stays off unless all three Android variables are set |
 | `APPLE_TEAM_ID` | plain | Apple Developer team ID, issuer of the code-exchange client secret |
 | `APPLE_KEY_ID` | plain | Key ID of the Sign in with Apple key |
 | `APPLE_PRIVATE_KEY` | secret | Contents of the Sign in with Apple `.p8` key (PKCS#8 PEM; `\n` escapes are accepted) |
@@ -444,6 +447,13 @@ Apple Developer, Certificates, Identifiers & Profiles:
   serve one yet.
 - Register an email source for the private relay service if Keycast's own emails to relay
   addresses should be delivered; that applies to the apps as well.
+
+For Apple in the Android app, create a second Services ID (`APPLE_ANDROID_SERVICES_ID`, e.g.
+`co.openvine.app.android`) with Sign in with Apple enabled, grouped with the same primary App ID.
+Add the login domain and the Return URL
+`https://login.divine.video/api/headless/social-login/apple/callback`
+(`APPLE_ANDROID_REDIRECT_URI`). A separate ID keeps tokens from the login page and the Android app
+apart; the same Sign in with Apple key exchanges codes for both.
 
 Content Security Policy: Keycast sets none today. A CSP added in front of the login page must allow
 scripts from `https://accounts.google.com/gsi/client` and
