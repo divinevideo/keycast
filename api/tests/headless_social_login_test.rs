@@ -36,9 +36,9 @@ use keycast_api::{
     email_service::{DevEmailSender, EmailSender},
     handlers::http_rpc_handler::new_http_handler_cache,
     social_identity::{
-        sha256_hex, AppleSettings, AppleWebSettings, GoogleSettings, GoogleWebSettings, JwkSet,
-        JwksFetchError, JwksFetcher, SignInChannel, SocialIdentityVerifier, SocialLoginProviders,
-        SocialLoginSettings,
+        sha256_hex, AppleAndroidSettings, AppleSettings, AppleWebSettings, GoogleSettings,
+        GoogleWebSettings, JwkSet, JwksFetchError, JwksFetcher, SignInChannel,
+        SocialIdentityVerifier, SocialLoginProviders, SocialLoginSettings,
     },
     state::KeycastState,
     ucan_auth::validate_ucan_token,
@@ -74,6 +74,10 @@ const APPLE_BUNDLE: &str = "co.example.app";
 /// The login page signs in to Apple with a Services ID; bundle IDs only work in the app.
 const APPLE_SERVICES_ID: &str = "co.example.app.web";
 const APPLE_WEB_RETURN_URL: &str = "https://login.divine.example/api/oauth/authorize";
+/// The Android app signs in with Apple's web flow, for a Services ID of its own.
+const APPLE_ANDROID_SERVICES_ID: &str = "co.example.app.android";
+const APPLE_ANDROID_RETURN_URL: &str =
+    "https://login.divine.example/api/headless/social-login/apple/callback";
 const GOOGLE_ISSUER: &str = "https://accounts.google.com";
 const APPLE_ISSUER: &str = "https://appleid.apple.com";
 const KID: &str = "social-test-key";
@@ -165,6 +169,11 @@ fn settings() -> SocialLoginSettings {
         apple_web: Some(AppleWebSettings {
             services_id: APPLE_SERVICES_ID.to_string(),
             redirect_uri: APPLE_WEB_RETURN_URL.to_string(),
+        }),
+        apple_android: Some(AppleAndroidSettings {
+            services_id: APPLE_ANDROID_SERVICES_ID.to_string(),
+            redirect_uri: APPLE_ANDROID_RETURN_URL.to_string(),
+            packages: vec![APPLE_BUNDLE.to_string()],
         }),
         apple_signing_key: None,
     }
@@ -446,6 +455,13 @@ impl TokenSpec {
     fn apple_web(subject: &str, email: &str, raw_nonce: &str) -> Self {
         let mut spec = Self::apple(subject, email, raw_nonce);
         spec.audience = APPLE_SERVICES_ID.to_string();
+        spec
+    }
+
+    /// A token Apple's web flow issues to the Android app, addressed to its Services ID.
+    fn apple_android(subject: &str, email: &str, raw_nonce: &str) -> Self {
+        let mut spec = Self::apple(subject, email, raw_nonce);
+        spec.audience = APPLE_ANDROID_SERVICES_ID.to_string();
         spec
     }
 
@@ -1387,6 +1403,7 @@ async fn unconfigured_provider_is_unavailable() {
     let mut ctx = context().await;
     let mut google_only = settings();
     google_only.apple = None;
+    google_only.apple_android = None;
     ctx.providers = Arc::new(SocialLoginProviders::new(
         SocialIdentityVerifier::new(google_only, ctx.jwks.clone()),
         None,
@@ -2083,6 +2100,44 @@ async fn login_page_and_app_tokens_are_not_interchangeable() {
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{provider}: {body}");
         assert_eq!(body["code"], "INVALID_TOKEN");
     }
+}
+
+#[tokio::test]
+async fn apple_on_android_reaches_the_account_the_iphone_uses() {
+    let ctx = context().await;
+    let subject = unique("apple-sub");
+    let email = format!("{}@privaterelay.appleid.com", unique("relay"));
+
+    let nonce = unique("nonce");
+    let iphone = TokenSpec::apple(&subject, &email, &nonce).sign();
+    let (status, first) = ctx.post(request("apple", &iphone, &nonce)).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+
+    // Grouped under the app's App ID, the Android Services ID reports the same subject.
+    let nonce = unique("nonce");
+    let android = TokenSpec::apple_android(&subject, &email, &nonce).sign();
+    let (status, second) = ctx.post(request("apple", &android, &nonce)).await;
+
+    ctx.cleanup().await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["pubkey"], first["pubkey"]);
+    assert_eq!(second["created"], false);
+}
+
+#[tokio::test]
+async fn android_apple_tokens_are_not_accepted_on_the_login_page() {
+    let ctx = context().await;
+    let raw_nonce = ctx.login_page_nonce().await;
+    let token = TokenSpec::apple_android(&unique("apple-sub"), &gmail(), &raw_nonce).sign();
+
+    let response = ctx.web_sign_in("apple", &token, Some(&raw_nonce)).await;
+    assert_eq!(
+        response.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        response.body
+    );
+    assert_eq!(response.json()["code"], "INVALID_TOKEN");
 }
 
 #[tokio::test]
