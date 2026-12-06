@@ -13,6 +13,7 @@ use axum::{
 use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::MAX_CREATOR_BINDING_PAYLOAD_BYTES;
+use keycast_core::dm_notify::{NotifyHostAllowlist, NotifyTarget};
 use keycast_core::metrics::METRICS;
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
@@ -24,7 +25,7 @@ use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -47,6 +48,11 @@ const MAX_UNWRAP_BATCH: usize = 100;
 /// The shared rumor is processed sequentially so this is also a hard bound on
 /// per-request seal and gift-wrap crypto.
 const MAX_WRAP_BATCH: usize = 100;
+
+/// Divine relay hosts a `nip17_wrap_batch` notify proof may name, read once
+/// from `DM_NOTIFY_ALLOWED_HOSTS`. Empty means no proof is ever signed.
+static DM_NOTIFY_ALLOWLIST: LazyLock<NotifyHostAllowlist> =
+    LazyLock::new(NotifyHostAllowlist::from_env);
 
 #[derive(Debug)]
 enum AccountGateLoadError {
@@ -364,7 +370,7 @@ async fn nostr_rpc_inner(
         }
 
         "nip17_wrap_batch" => {
-            let batch = parse_nip17_wrap_batch_params(&req.params)?;
+            let mut batch = parse_nip17_wrap_batch_params(&req.params, &DM_NOTIFY_ALLOWLIST)?;
 
             // Common rumor failures invalidate every possible recipient slot,
             // so reject them once at request level before any crypto.
@@ -394,8 +400,10 @@ async fn nostr_rpc_inner(
                     .iter()
                     .filter_map(|recipient| recipient.as_ref().ok())
                 {
-                    enforce_minor_dm_encrypt(&handler, recipient)?;
+                    enforce_minor_dm_encrypt(&handler, &recipient.pubkey)?;
                 }
+                // Protected minors send no DM alerts.
+                drop_notify_targets(&mut batch.recipients);
             }
 
             // Sequential construction bounds blocking crypto and naturally
@@ -1543,15 +1551,33 @@ fn parse_canonical_payload_params(params: &[JsonValue]) -> Result<Vec<u8>, RpcEr
 
 struct Nip17WrapBatchParams {
     rumor: UnsignedEvent,
-    recipients: Vec<Result<PublicKey, ()>>,
+    recipients: Vec<Result<WrapRecipient, ()>>,
 }
 
-/// Parse `[rumor_object, [recipient_pubkey_hex...]]`.
+/// One `nip17_wrap_batch` recipient, with the notify proof it asked for if
+/// that request was acceptable.
+#[derive(Debug)]
+struct WrapRecipient {
+    pubkey: PublicKey,
+    notify: Option<NotifyTarget>,
+}
+
+/// Parse `[rumor_object, [recipient...]]`.
+///
+/// A recipient is a pubkey hex string, or an object
+/// `{"pubkey": "<hex>", "notify": {"url": "<https url>", "ticket": "<64 hex>"}}`
+/// whose `notify` is optional.
 ///
 /// The shared rumor and recipient-list shape are request-level concerns.
 /// Individual malformed recipient entries remain positional per-item errors so
-/// valid siblings can still be wrapped without reindexing the response.
-fn parse_nip17_wrap_batch_params(params: &[JsonValue]) -> Result<Nip17WrapBatchParams, RpcError> {
+/// valid siblings can still be wrapped without reindexing the response. An
+/// unacceptable `notify` only costs that entry its proof: the wrap is still
+/// built, and nothing about the rejection is reported or logged, since the
+/// entry carries the recipient's push ticket.
+fn parse_nip17_wrap_batch_params(
+    params: &[JsonValue],
+    notify_allowlist: &NotifyHostAllowlist,
+) -> Result<Nip17WrapBatchParams, RpcError> {
     if params.len() != 2 {
         return Err(RpcError::InvalidParams(
             "Expected rumor and recipient list parameters".into(),
@@ -1586,19 +1612,55 @@ fn parse_nip17_wrap_batch_params(params: &[JsonValue]) -> Result<Nip17WrapBatchP
 
     let recipients = recipient_values
         .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .ok_or(())
-                .and_then(|hex| PublicKey::from_hex(hex).map_err(|_| ()))
-        })
+        .map(|value| parse_wrap_recipient(value, notify_allowlist))
         .collect();
 
     Ok(Nip17WrapBatchParams { rumor, recipients })
 }
 
+fn parse_wrap_recipient(
+    value: &JsonValue,
+    notify_allowlist: &NotifyHostAllowlist,
+) -> Result<WrapRecipient, ()> {
+    let (pubkey, notify) = match value {
+        JsonValue::String(hex) => (hex.as_str(), None),
+        JsonValue::Object(entry) => (
+            entry.get("pubkey").and_then(JsonValue::as_str).ok_or(())?,
+            entry.get("notify"),
+        ),
+        _ => return Err(()),
+    };
+    let pubkey = PublicKey::from_hex(pubkey).map_err(|_| ())?;
+    let notify = notify.and_then(|notify| {
+        let url = notify.get("url")?.as_str()?;
+        let ticket = notify.get("ticket")?.as_str()?;
+        NotifyTarget::validate(url, ticket, notify_allowlist)
+    });
+    Ok(WrapRecipient { pubkey, notify })
+}
+
+/// Removes every notify request from a batch, leaving its wraps unchanged.
+fn drop_notify_targets(recipients: &mut [Result<WrapRecipient, ()>]) {
+    for recipient in recipients.iter_mut().flatten() {
+        recipient.notify = None;
+    }
+}
+
 fn error_slot(code: &str) -> JsonValue {
     serde_json::json!({ "error": code })
+}
+
+fn wrap_slot(gift_wrap: &Event, notify_proof: Option<&Event>) -> JsonValue {
+    let Ok(gift_wrap) = serde_json::to_value(gift_wrap) else {
+        return error_slot("internal");
+    };
+    let mut slot = serde_json::json!({ "gift_wrap": gift_wrap });
+    // A proof that fails to serialize is dropped: the wrap still goes out,
+    // with no alert.
+    if let Some(proof) = notify_proof.and_then(|proof| serde_json::to_value(proof).ok()) {
+        slot["notifyProof"] = proof;
+    }
+    slot
 }
 
 /// Build ordered, index-aligned gift wraps for one shared rumor.
@@ -1606,10 +1668,14 @@ fn error_slot(code: &str) -> JsonValue {
 /// Construction is deliberately sequential: a request can contain at most
 /// [`MAX_WRAP_BATCH`] recipients, and one in-flight recipient at a time keeps
 /// per-request work bounded while preserving duplicate slots.
+///
+/// A slot is `{"gift_wrap": <event>}`, plus `"notifyProof": <event>` when the
+/// recipient asked for one and it was signed; an older client never sees the
+/// extra key.
 async fn wrap_gift_wrap_batch(
     handler: &Arc<HttpRpcHandler>,
     rumor: &UnsignedEvent,
-    recipients: &[Result<PublicKey, ()>],
+    recipients: &[Result<WrapRecipient, ()>],
 ) -> Vec<JsonValue> {
     let mut rumor = rumor.clone();
     rumor.ensure_id();
@@ -1620,13 +1686,14 @@ async fn wrap_gift_wrap_batch(
         let slot = match recipient {
             Err(()) => error_slot("invalid_recipient"),
             Ok(recipient) => match handler
-                .nip17_wrap_prevalidated_plaintext(&plaintext, recipient)
+                .nip17_wrap_prevalidated_plaintext_with_notify(
+                    &plaintext,
+                    &recipient.pubkey,
+                    recipient.notify.clone(),
+                )
                 .await
             {
-                Ok(gift_wrap) => match serde_json::to_value(gift_wrap) {
-                    Ok(event) => serde_json::json!({ "gift_wrap": event }),
-                    Err(_) => error_slot("internal"),
-                },
+                Ok((gift_wrap, notify_proof)) => wrap_slot(&gift_wrap, notify_proof.as_ref()),
                 Err(error) => error_slot(error.code()),
             },
         };
@@ -2031,18 +2098,25 @@ mod tests {
             serde_json::json!([receiver_hex, "not-a-pubkey", receiver.public_key().to_hex()]),
         ];
 
-        let parsed = parse_nip17_wrap_batch_params(&params).expect("valid batch shape");
+        let parsed =
+            parse_nip17_wrap_batch_params(&params, &notify_allowlist()).expect("valid batch shape");
 
         assert_eq!(parsed.rumor.pubkey, sender.public_key());
         assert_eq!(parsed.recipients.len(), 3);
         assert_eq!(
-            parsed.recipients[0].as_ref().expect("valid recipient"),
-            &receiver.public_key()
+            parsed.recipients[0]
+                .as_ref()
+                .expect("valid recipient")
+                .pubkey,
+            receiver.public_key()
         );
         assert!(parsed.recipients[1].is_err());
         assert_eq!(
-            parsed.recipients[2].as_ref().expect("duplicate recipient"),
-            &receiver.public_key()
+            parsed.recipients[2]
+                .as_ref()
+                .expect("duplicate recipient")
+                .pubkey,
+            receiver.public_key()
         );
     }
 
@@ -2052,31 +2126,345 @@ mod tests {
         let receiver = Keys::generate();
         let rumor = wrap_rumor_value(sender.public_key(), receiver.public_key());
 
-        let empty = parse_nip17_wrap_batch_params(&[rumor.clone(), serde_json::json!([])]);
+        let empty = parse_nip17_wrap_batch_params(
+            &[rumor.clone(), serde_json::json!([])],
+            &notify_allowlist(),
+        );
         assert!(matches!(empty, Err(RpcError::InvalidParams(_))));
 
         let recipients = vec![receiver.public_key().to_hex(); MAX_WRAP_BATCH + 1];
-        let over_cap =
-            parse_nip17_wrap_batch_params(&[rumor, serde_json::to_value(recipients).unwrap()]);
+        let over_cap = parse_nip17_wrap_batch_params(
+            &[rumor, serde_json::to_value(recipients).unwrap()],
+            &notify_allowlist(),
+        );
         assert!(matches!(over_cap, Err(RpcError::InvalidParams(_))));
     }
 
     #[test]
     fn parse_wrap_batch_rejects_malformed_or_non_nip17_rumor() {
-        let malformed = parse_nip17_wrap_batch_params(&[
-            serde_json::json!({ "kind": 14 }),
-            serde_json::json!(["not-a-pubkey"]),
-        ]);
+        let malformed = parse_nip17_wrap_batch_params(
+            &[
+                serde_json::json!({ "kind": 14 }),
+                serde_json::json!(["not-a-pubkey"]),
+            ],
+            &notify_allowlist(),
+        );
         assert!(matches!(malformed, Err(RpcError::InvalidParams(_))));
 
         let sender = Keys::generate();
         let receiver = Keys::generate();
         let note = nostr_sdk::EventBuilder::text_note("not a rumor").build(sender.public_key());
-        let wrong_kind = parse_nip17_wrap_batch_params(&[
-            serde_json::to_value(note).unwrap(),
-            serde_json::json!([receiver.public_key().to_hex()]),
-        ]);
+        let wrong_kind = parse_nip17_wrap_batch_params(
+            &[
+                serde_json::to_value(note).unwrap(),
+                serde_json::json!([receiver.public_key().to_hex()]),
+            ],
+            &notify_allowlist(),
+        );
         assert!(matches!(wrong_kind, Err(RpcError::InvalidParams(_))));
+    }
+
+    const NOTIFY_URL: &str = "https://relay.divine.video/api/dm/notify";
+    const NOTIFY_TICKET: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    fn notify_allowlist() -> NotifyHostAllowlist {
+        NotifyHostAllowlist::parse("relay.divine.video")
+    }
+
+    fn plain_recipient(pubkey: PublicKey) -> WrapRecipient {
+        WrapRecipient {
+            pubkey,
+            notify: None,
+        }
+    }
+
+    fn notify_recipient(pubkey: PublicKey) -> WrapRecipient {
+        WrapRecipient {
+            pubkey,
+            notify: NotifyTarget::validate(NOTIFY_URL, NOTIFY_TICKET, &notify_allowlist()),
+        }
+    }
+
+    fn notify_entry(pubkey: &PublicKey, url: &str, ticket: &str) -> JsonValue {
+        serde_json::json!({
+            "pubkey": pubkey.to_hex(),
+            "notify": { "url": url, "ticket": ticket },
+        })
+    }
+
+    fn parsed_notify(params: &[JsonValue]) -> Vec<Option<bool>> {
+        parse_nip17_wrap_batch_params(params, &notify_allowlist())
+            .expect("valid batch shape")
+            .recipients
+            .iter()
+            .map(|recipient| recipient.as_ref().ok().map(|r| r.notify.is_some()))
+            .collect()
+    }
+
+    #[test]
+    fn parse_wrap_batch_accepts_object_entries_beside_bare_pubkeys() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let params = vec![
+            wrap_rumor_value(sender.public_key(), receiver.public_key()),
+            serde_json::json!([
+                receiver.public_key().to_hex(),
+                { "pubkey": receiver.public_key().to_hex() },
+                notify_entry(&receiver.public_key(), NOTIFY_URL, NOTIFY_TICKET),
+                { "notify": { "url": NOTIFY_URL, "ticket": NOTIFY_TICKET } },
+                { "pubkey": "not-a-pubkey" },
+                { "pubkey": 7 },
+            ]),
+        ];
+
+        let parsed = parse_nip17_wrap_batch_params(&params, &notify_allowlist()).unwrap();
+
+        assert_eq!(parsed.recipients.len(), 6);
+        for idx in 0..3 {
+            assert_eq!(
+                parsed.recipients[idx]
+                    .as_ref()
+                    .expect("valid recipient")
+                    .pubkey,
+                receiver.public_key()
+            );
+        }
+        assert_eq!(
+            parsed_notify(&params),
+            vec![Some(false), Some(false), Some(true), None, None, None]
+        );
+    }
+
+    #[test]
+    fn parse_wrap_batch_drops_an_unacceptable_notify_but_keeps_the_recipient() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let pubkey = receiver.public_key();
+        let params = vec![
+            wrap_rumor_value(sender.public_key(), pubkey),
+            serde_json::json!([
+                notify_entry(&pubkey, "http://relay.divine.video/api/dm/notify", NOTIFY_TICKET),
+                notify_entry(&pubkey, "https://evil.example/api/dm/notify", NOTIFY_TICKET),
+                notify_entry(&pubkey, NOTIFY_URL, &NOTIFY_TICKET.to_uppercase()),
+                notify_entry(&pubkey, NOTIFY_URL, "abc"),
+                { "pubkey": pubkey.to_hex(), "notify": "nope" },
+                { "pubkey": pubkey.to_hex(), "notify": { "url": NOTIFY_URL } },
+                { "pubkey": pubkey.to_hex(), "notify": { "url": 1, "ticket": NOTIFY_TICKET } },
+                { "pubkey": pubkey.to_hex(), "notify": null },
+            ]),
+        ];
+
+        assert_eq!(parsed_notify(&params), vec![Some(false); 8]);
+    }
+
+    #[test]
+    fn parse_wrap_batch_signs_nothing_when_no_host_is_configured() {
+        let sender = Keys::generate();
+        let receiver = Keys::generate();
+        let params = vec![
+            wrap_rumor_value(sender.public_key(), receiver.public_key()),
+            serde_json::json!([notify_entry(
+                &receiver.public_key(),
+                NOTIFY_URL,
+                NOTIFY_TICKET
+            )]),
+        ];
+
+        let parsed =
+            parse_nip17_wrap_batch_params(&params, &NotifyHostAllowlist::default()).unwrap();
+
+        assert!(parsed.recipients[0].as_ref().unwrap().notify.is_none());
+    }
+
+    #[test]
+    fn verified_minor_batches_carry_no_notify_targets() {
+        let receiver = Keys::generate();
+        let mut recipients = vec![
+            Ok(notify_recipient(receiver.public_key())),
+            Err(()),
+            Ok(plain_recipient(receiver.public_key())),
+        ];
+
+        drop_notify_targets(&mut recipients);
+
+        assert!(recipients
+            .iter()
+            .filter_map(|recipient| recipient.as_ref().ok())
+            .all(|recipient| recipient.notify.is_none()));
+        assert_eq!(recipients.len(), 3);
+        assert!(recipients[1].is_err());
+    }
+
+    #[tokio::test]
+    async fn wrap_batch_returns_a_notify_proof_signed_by_the_wraps_key() {
+        let handler = Arc::new(create_test_handler_with_dpop(None));
+        let receiver = Keys::generate();
+        let rumor = nostr_sdk::EventBuilder::private_msg_rumor(receiver.public_key(), "alert me")
+            .build(handler.public_key());
+        let before = nostr_sdk::Timestamp::now();
+        let recipients = vec![
+            Ok(notify_recipient(receiver.public_key())),
+            Ok(plain_recipient(handler.public_key())),
+        ];
+
+        let results = wrap_gift_wrap_batch(&handler, &rumor, &recipients).await;
+
+        let wrap: Event = serde_json::from_value(results[0]["gift_wrap"].clone()).unwrap();
+        let proof: Event = serde_json::from_value(results[0]["notifyProof"].clone())
+            .expect("a notify entry gets a signed proof event");
+        proof.verify().expect("proof verifies");
+        assert_eq!(proof.pubkey, wrap.pubkey, "signed by the wrap's own key");
+        assert_eq!(proof.kind.as_u16(), 27235);
+        assert_eq!(proof.content, "");
+        assert!(proof.created_at >= before, "signed now, not backdated");
+        let body = format!(
+            r#"{{"wrapId":"{}","ticket":"{}"}}"#,
+            wrap.id.to_hex(),
+            NOTIFY_TICKET
+        );
+        let payload = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(body.as_bytes()));
+        assert_eq!(
+            results[0]["notifyProof"]["tags"],
+            serde_json::json!([["u", NOTIFY_URL], ["method", "POST"], ["payload", payload],])
+        );
+        let unwrapped = nostr_sdk::nips::nip59::UnwrappedGift::from_gift_wrap(&receiver, &wrap)
+            .await
+            .expect("recipient unwraps");
+        assert_eq!(unwrapped.rumor.content, "alert me");
+
+        let keys: Vec<&String> = results[1].as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            vec!["gift_wrap"],
+            "an entry without notify is unchanged"
+        );
+        assert_eq!(batch_operation_outcome(&results), "success");
+    }
+
+    #[tokio::test]
+    async fn wrap_batch_builds_the_wrap_without_a_proof_for_a_rejected_notify() {
+        let handler = Arc::new(create_test_handler_with_dpop(None));
+        let receiver = Keys::generate();
+        let rumor = wrap_rumor_value(handler.public_key(), receiver.public_key());
+        let pubkey = receiver.public_key();
+        let params = vec![
+            rumor.clone(),
+            serde_json::json!([
+                notify_entry(
+                    &pubkey,
+                    "http://relay.divine.video/api/dm/notify",
+                    NOTIFY_TICKET
+                ),
+                notify_entry(&pubkey, "https://evil.example/api/dm/notify", NOTIFY_TICKET),
+                notify_entry(&pubkey, NOTIFY_URL, "not-a-ticket"),
+            ]),
+        ];
+        let batch = parse_nip17_wrap_batch_params(&params, &notify_allowlist()).unwrap();
+
+        let results = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
+
+        assert_eq!(results.len(), 3);
+        for slot in &results {
+            let keys: Vec<&String> = slot.as_object().unwrap().keys().collect();
+            assert_eq!(keys, vec!["gift_wrap"]);
+            assert_gift_wrap_has_recipient_p_tag(slot, &pubkey);
+        }
+    }
+
+    /// Runs `body` on a runtime whose every thread, blocking-pool threads
+    /// included, logs at TRACE into the returned buffer. A thread-local
+    /// subscriber would miss the wrap crypto, which runs on `spawn_blocking`.
+    fn capture_logs<F: std::future::Future<Output = ()>>(body: impl FnOnce() -> F) -> String {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let writer = {
+            let buffer = buffer.clone();
+            move || CapturedLogs(buffer.clone())
+        };
+        let dispatch = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(writer)
+                .finish(),
+        );
+        let thread_dispatch = dispatch.clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .on_thread_start(move || {
+                std::mem::forget(tracing::dispatcher::set_default(&thread_dispatch));
+            })
+            .build()
+            .unwrap();
+        tracing::dispatcher::with_default(&dispatch, || runtime.block_on(body()));
+        drop(runtime);
+        let bytes = buffer.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn wrap_batch_never_logs_the_ticket_or_the_proof() {
+        let results = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = results.clone();
+        let logs = capture_logs(move || async move {
+            // Positive controls: capture reaches both the async worker and
+            // the blocking pool the wrap crypto runs on.
+            tracing::info!("capture-control-async");
+            tokio::task::spawn_blocking(|| tracing::info!("capture-control-blocking"))
+                .await
+                .unwrap();
+
+            let handler = Arc::new(create_test_handler_with_dpop(None));
+            let receiver = Keys::generate();
+            let rumor =
+                nostr_sdk::EventBuilder::private_msg_rumor(receiver.public_key(), "secret text")
+                    .build(handler.public_key());
+            let params = vec![
+                serde_json::to_value(&rumor).unwrap(),
+                serde_json::json!([
+                    notify_entry(&receiver.public_key(), NOTIFY_URL, NOTIFY_TICKET),
+                    notify_entry(
+                        &receiver.public_key(),
+                        "http://evil.example/x",
+                        NOTIFY_TICKET
+                    ),
+                ]),
+            ];
+            let batch = parse_nip17_wrap_batch_params(&params, &notify_allowlist()).unwrap();
+            tracing::debug!(recipients = ?batch.recipients.iter().map(|r| r.as_ref().ok().map(|r| &r.notify)).collect::<Vec<_>>(), "capture-debug-notify");
+            let slots = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
+            *captured.lock().unwrap() = slots;
+        });
+
+        assert!(logs.contains("capture-control-async"), "{logs}");
+        assert!(logs.contains("capture-control-blocking"), "{logs}");
+        assert!(logs.contains("capture-debug-notify"), "{logs}");
+        let results = results.lock().unwrap();
+        let proof = &results[0]["notifyProof"];
+        let wrap_id = results[0]["gift_wrap"]["id"].as_str().unwrap();
+        let payload = proof["tags"][2][1].as_str().expect("proof was signed");
+        let secrets = [
+            NOTIFY_TICKET,
+            payload,
+            proof["id"].as_str().unwrap(),
+            proof["sig"].as_str().unwrap(),
+        ];
+        for secret in secrets {
+            assert!(!logs.contains(secret), "logs leaked {secret}");
+        }
+        assert!(!logs.contains(&format!(r#""wrapId":"{wrap_id}""#)));
     }
 
     #[test]
@@ -2238,10 +2626,10 @@ mod tests {
         )
         .build(handler.public_key());
         let recipients = vec![
-            Ok(receiver_a.public_key()),
+            Ok(plain_recipient(receiver_a.public_key())),
             Err(()),
-            Ok(receiver_b.public_key()),
-            Ok(receiver_a.public_key()),
+            Ok(plain_recipient(receiver_b.public_key())),
+            Ok(plain_recipient(receiver_a.public_key())),
         ];
 
         let results = wrap_gift_wrap_batch(&handler, &rumor, &recipients).await;

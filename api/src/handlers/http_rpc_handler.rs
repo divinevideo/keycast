@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::validate_creator_binding_payload;
+use keycast_core::dm_notify::NotifyTarget;
 use keycast_core::nip59::GiftUnwrapError;
 use keycast_core::secret_types::DecryptedPlaintext;
 use keycast_core::signing_session::{CacheKey, SessionError, SigningSession};
@@ -535,6 +536,23 @@ impl HttpRpcHandler {
         plaintext: &str,
         recipient: &PublicKey,
     ) -> Result<Event, WrapError> {
+        self.nip17_wrap_prevalidated_plaintext_with_notify(plaintext, recipient, None)
+            .await
+            .map(|(gift_wrap, _)| gift_wrap)
+    }
+
+    /// Build one NIP-59 gift wrap as [`Self::nip17_wrap_prevalidated_plaintext`]
+    /// does and, for a `notify` target, the wrap's DM notify proof, signed with
+    /// the wrap's ephemeral key before that key is dropped.
+    ///
+    /// The proof is best effort: a wrap whose proof cannot be signed is still
+    /// returned. Neither the ticket nor the proof is logged.
+    pub(crate) async fn nip17_wrap_prevalidated_plaintext_with_notify(
+        &self,
+        plaintext: &str,
+        recipient: &PublicKey,
+        notify: Option<NotifyTarget>,
+    ) -> Result<(Event, Option<Event>), WrapError> {
         if !self.is_valid() {
             return Err(WrapError::AuthorizationInvalid);
         }
@@ -565,7 +583,11 @@ impl HttpRpcHandler {
 
         let recipient = *recipient;
         keycast_core::panic_scope::spawn_blocking(move || {
-            keycast_core::nip59::gift_wrap_from_seal(&recipient, &signed_seal)
+            keycast_core::nip59::gift_wrap_from_seal_with_notify(
+                &recipient,
+                &signed_seal,
+                notify.as_ref(),
+            )
         })
         .await
         .map_err(|_| WrapError::WrapFailed)?
