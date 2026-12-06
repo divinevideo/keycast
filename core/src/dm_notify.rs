@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 /// Unset or empty means no proof is ever signed.
 pub const DM_NOTIFY_ALLOWED_HOSTS_ENV: &str = "DM_NOTIFY_ALLOWED_HOSTS";
 
+/// The only path a notify proof may name: the relay's DM alert endpoint.
+pub const DM_NOTIFY_PATH: &str = "/api/dm/notify";
+
 /// Longest notify URL accepted, in bytes.
 const MAX_NOTIFY_URL_BYTES: usize = 2048;
 
@@ -16,18 +19,24 @@ const MAX_NOTIFY_URL_BYTES: usize = 2048;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NotifyHostAllowlist {
     hosts: Vec<String>,
+    rejected: Vec<String>,
 }
 
 impl NotifyHostAllowlist {
     /// Parses a comma-separated host list. Entries are trimmed and lowercased;
     /// empty entries are skipped.
+    ///
+    /// An entry that is not a bare ASCII (or punycode) host, such as
+    /// `https://host`, `host:443`, `host/`, `host.` or a Unicode name, could
+    /// never match a parsed URL's host. It is left out and listed by
+    /// [`Self::rejected`] so startup can warn about it.
     pub fn parse(value: &str) -> Self {
-        let hosts = value
+        let (hosts, rejected) = value
             .split(',')
             .map(|host| host.trim().to_ascii_lowercase())
             .filter(|host| !host.is_empty())
-            .collect();
-        Self { hosts }
+            .partition(|host| is_bare_ascii_host(host));
+        Self { hosts, rejected }
     }
 
     /// Reads [`DM_NOTIFY_ALLOWED_HOSTS_ENV`]. Unset means an empty allowlist.
@@ -42,6 +51,16 @@ impl NotifyHostAllowlist {
         self.hosts.is_empty()
     }
 
+    /// How many hosts are allowed.
+    pub fn len(&self) -> usize {
+        self.hosts.len()
+    }
+
+    /// Configured entries left out because they are not bare ASCII hosts.
+    pub fn rejected(&self) -> &[String] {
+        &self.rejected
+    }
+
     fn allows(&self, host: &str) -> bool {
         self.hosts
             .iter()
@@ -49,10 +68,18 @@ impl NotifyHostAllowlist {
     }
 }
 
+fn is_bare_ascii_host(host: &str) -> bool {
+    !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+}
+
 /// A validated request to sign a notify proof for one recipient wrap.
 ///
-/// Carries the recipient's push ticket, a secret: its `Debug` never prints it.
-#[derive(Clone)]
+/// Carries the recipient's push ticket, a secret: its `Debug` never prints
+/// it, and it is not `Clone`, so the ticket is moved rather than copied on its
+/// way to the signer.
 pub struct NotifyTarget {
     url: String,
     ticket: String,
@@ -66,7 +93,8 @@ impl std::fmt::Debug for NotifyTarget {
 
 impl NotifyTarget {
     /// Accepts `url` and `ticket` only when the URL is `https`, carries no
-    /// credentials and names an allowlisted host, and the ticket is 64
+    /// credentials, names an allowlisted host on the default port, and has the
+    /// path [`DM_NOTIFY_PATH`] with no query or fragment; and the ticket is 64
     /// lowercase hex characters. Anything else is `None`, never an error that
     /// could echo the ticket.
     pub fn validate(url: &str, ticket: &str, allowlist: &NotifyHostAllowlist) -> Option<Self> {
@@ -78,9 +106,15 @@ impl NotifyTarget {
         // normalized.
         let parsed = Url::parse(url).ok()?;
         let host = parsed.host_str()?;
+        // `port()` is `None` for an explicit `:443` too, which the relay's
+        // exact `u` check then decides.
         let acceptable = parsed.scheme() == "https"
             && parsed.username().is_empty()
             && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.path() == DM_NOTIFY_PATH
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
             && allowlist.allows(host);
         acceptable.then(|| Self {
             url: url.to_string(),
@@ -177,8 +211,43 @@ mod tests {
                 "staging-relay.divine.video".to_string()
             ]
         );
+        assert_eq!(allowlist().len(), 2);
+        assert!(allowlist().rejected().is_empty());
         assert!(NotifyHostAllowlist::parse("").is_empty());
         assert!(NotifyHostAllowlist::parse(" , ").is_empty());
+    }
+
+    #[test]
+    fn allowlist_leaves_out_entries_that_are_not_bare_ascii_hosts() {
+        let parsed = NotifyHostAllowlist::parse(
+            "https://relay.divine.video,relay.divine.video:443,relay.divine.video/,\
+             relay.divine.video.,rélay.divine.video,ok.divine.video",
+        );
+
+        assert_eq!(parsed.hosts, vec!["ok.divine.video".to_string()]);
+        assert_eq!(
+            parsed.rejected(),
+            [
+                "https://relay.divine.video",
+                "relay.divine.video:443",
+                "relay.divine.video/",
+                "relay.divine.video.",
+                "rélay.divine.video",
+            ]
+        );
+        assert!(NotifyTarget::validate(NOTIFY_URL, TICKET, &parsed).is_none());
+    }
+
+    #[test]
+    fn allowlist_accepts_a_punycode_host_that_a_unicode_url_parses_to() {
+        let parsed = NotifyHostAllowlist::parse("xn--rlay-bpa.divine.video");
+
+        assert!(NotifyTarget::validate(
+            "https://rélay.divine.video/api/dm/notify",
+            TICKET,
+            &parsed
+        )
+        .is_some());
     }
 
     #[test]
@@ -203,6 +272,13 @@ mod tests {
             "https://user:pass@relay.divine.video/api/dm/notify",
             "https://user@relay.divine.video/api/dm/notify",
             "https://evil.com/relay.divine.video",
+            "https://relay.divine.video/api/dm/other",
+            "https://relay.divine.video/api/dm/notify/",
+            "https://relay.divine.video/",
+            "https://relay.divine.video",
+            "https://relay.divine.video/api/dm/notify?x=1",
+            "https://relay.divine.video/api/dm/notify#x",
+            "https://relay.divine.video:8443/api/dm/notify",
             "relay.divine.video/api/dm/notify",
             "not a url",
             "",
@@ -213,7 +289,10 @@ mod tests {
                 "{url} must be rejected"
             );
         }
-        let too_long = format!("{NOTIFY_URL}?{}", "a".repeat(MAX_NOTIFY_URL_BYTES));
+        let too_long = format!(
+            "https://relay.divine.video/{}/../api/dm/notify",
+            "a".repeat(MAX_NOTIFY_URL_BYTES)
+        );
         assert!(NotifyTarget::validate(&too_long, TICKET, &allowlist()).is_none());
     }
 

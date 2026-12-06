@@ -51,8 +51,18 @@ const MAX_WRAP_BATCH: usize = 100;
 
 /// Divine relay hosts a `nip17_wrap_batch` notify proof may name, read once
 /// from `DM_NOTIFY_ALLOWED_HOSTS`. Empty means no proof is ever signed.
-static DM_NOTIFY_ALLOWLIST: LazyLock<NotifyHostAllowlist> =
-    LazyLock::new(NotifyHostAllowlist::from_env);
+static DM_NOTIFY_ALLOWLIST: LazyLock<NotifyHostAllowlist> = LazyLock::new(|| {
+    let allowlist = NotifyHostAllowlist::from_env();
+    // Hosts are configuration, not secrets, so they can be logged.
+    for entry in allowlist.rejected() {
+        tracing::warn!(
+            entry = %entry,
+            "DM_NOTIFY_ALLOWED_HOSTS entry ignored: use a bare ASCII or punycode host"
+        );
+    }
+    tracing::info!(hosts = allowlist.len(), "DM notify proof allowlist loaded");
+    allowlist
+});
 
 #[derive(Debug)]
 enum AccountGateLoadError {
@@ -409,7 +419,7 @@ async fn nostr_rpc_inner(
             // Sequential construction bounds blocking crypto and naturally
             // preserves duplicate and positional recipient semantics.
             let operation_timer = HttpRpcOperationTimer::start(&req.method);
-            let results = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
+            let results = wrap_gift_wrap_batch(&handler, &batch.rumor, batch.recipients).await;
             operation_timer.finish(batch_operation_outcome(&results));
 
             // One coalesced activity update for the whole RPC request.
@@ -1675,7 +1685,7 @@ fn wrap_slot(gift_wrap: &Event, notify_proof: Option<&Event>) -> JsonValue {
 async fn wrap_gift_wrap_batch(
     handler: &Arc<HttpRpcHandler>,
     rumor: &UnsignedEvent,
-    recipients: &[Result<WrapRecipient, ()>],
+    recipients: Vec<Result<WrapRecipient, ()>>,
 ) -> Vec<JsonValue> {
     let mut rumor = rumor.clone();
     rumor.ensure_id();
@@ -1685,11 +1695,13 @@ async fn wrap_gift_wrap_batch(
     for recipient in recipients {
         let slot = match recipient {
             Err(()) => error_slot("invalid_recipient"),
+            // The notify target is moved, not cloned, so the ticket is never
+            // copied on its way to the signer.
             Ok(recipient) => match handler
                 .nip17_wrap_prevalidated_plaintext_with_notify(
                     &plaintext,
                     &recipient.pubkey,
-                    recipient.notify.clone(),
+                    recipient.notify,
                 )
                 .await
             {
@@ -2307,7 +2319,7 @@ mod tests {
             Ok(plain_recipient(handler.public_key())),
         ];
 
-        let results = wrap_gift_wrap_batch(&handler, &rumor, &recipients).await;
+        let results = wrap_gift_wrap_batch(&handler, &rumor, recipients).await;
 
         let wrap: Event = serde_json::from_value(results[0]["gift_wrap"].clone()).unwrap();
         let proof: Event = serde_json::from_value(results[0]["notifyProof"].clone())
@@ -2361,7 +2373,7 @@ mod tests {
         ];
         let batch = parse_nip17_wrap_batch_params(&params, &notify_allowlist()).unwrap();
 
-        let results = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
+        let results = wrap_gift_wrap_batch(&handler, &batch.rumor, batch.recipients).await;
 
         assert_eq!(results.len(), 3);
         for slot in &results {
@@ -2444,7 +2456,7 @@ mod tests {
             ];
             let batch = parse_nip17_wrap_batch_params(&params, &notify_allowlist()).unwrap();
             tracing::debug!(recipients = ?batch.recipients.iter().map(|r| r.as_ref().ok().map(|r| &r.notify)).collect::<Vec<_>>(), "capture-debug-notify");
-            let slots = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
+            let slots = wrap_gift_wrap_batch(&handler, &batch.rumor, batch.recipients).await;
             *captured.lock().unwrap() = slots;
         });
 
@@ -2632,9 +2644,11 @@ mod tests {
             Ok(plain_recipient(receiver_a.public_key())),
         ];
 
-        let results = wrap_gift_wrap_batch(&handler, &rumor, &recipients).await;
+        let recipient_count = recipients.len();
 
-        assert_eq!(results.len(), recipients.len());
+        let results = wrap_gift_wrap_batch(&handler, &rumor, recipients).await;
+
+        assert_eq!(results.len(), recipient_count);
         assert_eq!(results[1]["error"].as_str(), Some("invalid_recipient"));
         for (idx, receiver) in [
             (0usize, &receiver_a),

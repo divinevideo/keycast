@@ -543,9 +543,32 @@ async fn minor_rpc_nip44_encrypt_to_official_and_self_allowed() {
 // HTTP RPC (/api/nostr) — nip17_wrap_batch
 // ============================================================================
 
+const NOTIFY_URL: &str = "https://relay.divine.video/api/dm/notify";
+const NOTIFY_TICKET: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+/// Configures the notify host allowlist before the RPC reads it. The RPC
+/// reads `DM_NOTIFY_ALLOWED_HOSTS` once per process, so every
+/// `nip17_wrap_batch` test in this binary calls this first.
+fn allow_notify_host() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    // SAFETY: tests here are `#[serial]`, and this runs before any thread
+    // reads the variable.
+    ONCE.call_once(|| unsafe {
+        std::env::set_var("DM_NOTIFY_ALLOWED_HOSTS", "relay.divine.video")
+    });
+}
+
+fn notify_entry(pubkey: &PublicKey) -> Value {
+    json!({
+        "pubkey": pubkey.to_hex(),
+        "notify": { "url": NOTIFY_URL, "ticket": NOTIFY_TICKET },
+    })
+}
+
 #[tokio::test]
 #[serial]
 async fn minor_rpc_nip17_wrap_batch_to_official_and_self_allowed() {
+    allow_notify_host();
     let pool = setup_db().await;
     let tenant_id = create_test_tenant(&pool).await;
     let key_manager = FileKeyManager::new().expect("key manager");
@@ -589,6 +612,7 @@ async fn minor_rpc_nip17_wrap_batch_to_official_and_self_allowed() {
 #[tokio::test]
 #[serial]
 async fn minor_rpc_nip17_wrap_batch_to_arbitrary_slot_refused() {
+    allow_notify_host();
     let pool = setup_db().await;
     let tenant_id = create_test_tenant(&pool).await;
     let key_manager = FileKeyManager::new().expect("key manager");
@@ -616,6 +640,7 @@ async fn minor_rpc_nip17_wrap_batch_to_arbitrary_slot_refused() {
 #[tokio::test]
 #[serial]
 async fn minor_rpc_nip17_wrap_batch_embedded_arbitrary_recipient_refused() {
+    allow_notify_host();
     let pool = setup_db().await;
     let tenant_id = create_test_tenant(&pool).await;
     let key_manager = FileKeyManager::new().expect("key manager");
@@ -638,6 +663,132 @@ async fn minor_rpc_nip17_wrap_batch_embedded_arbitrary_recipient_refused() {
     .expect_err("approved self slot cannot smuggle an arbitrary rumor p-tag");
 
     assert_rpc_denied(err);
+}
+
+#[tokio::test]
+#[serial]
+async fn minor_rpc_nip17_wrap_batch_object_entries_wrap_without_a_notify_proof() {
+    allow_notify_host();
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let key_manager = FileKeyManager::new().expect("key manager");
+    let minor = setup_account(&pool, tenant_id, &key_manager, true).await;
+    let auth_state = create_test_auth_state(
+        pool.clone(),
+        Arc::new(Box::new(key_manager) as Box<dyn KeyManager>),
+    );
+    let rumor = unsigned_dm_json(14, &minor.keys, &[hq_pubkey()]);
+
+    let response = invoke_rpc(
+        tenant_id,
+        auth_state,
+        &minor.token,
+        "nip17_wrap_batch",
+        vec![
+            rumor,
+            json!([
+                { "pubkey": hq_pubkey().to_hex() },
+                notify_entry(&hq_pubkey()),
+                notify_entry(&minor.keys.public_key()),
+            ]),
+        ],
+    )
+    .await
+    .expect("object entries to official and self are allowed for a minor");
+
+    let slots = response
+        .result
+        .as_ref()
+        .and_then(Value::as_array)
+        .expect("ordered result slots");
+    assert_eq!(slots.len(), 3);
+    for slot in slots {
+        assert_eq!(slot["gift_wrap"]["kind"].as_u64(), Some(1059));
+        assert!(
+            slot.get("notifyProof").is_none(),
+            "protected minors never get a DM alert proof"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn minor_rpc_nip17_wrap_batch_object_entry_to_arbitrary_slot_refused() {
+    allow_notify_host();
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let key_manager = FileKeyManager::new().expect("key manager");
+    let minor = setup_account(&pool, tenant_id, &key_manager, true).await;
+    let auth_state = create_test_auth_state(
+        pool.clone(),
+        Arc::new(Box::new(key_manager) as Box<dyn KeyManager>),
+    );
+    let mallory = Keys::generate();
+    let rumor = unsigned_dm_json(14, &minor.keys, &[hq_pubkey()]);
+
+    for entry in [
+        json!({ "pubkey": mallory.public_key().to_hex() }),
+        notify_entry(&mallory.public_key()),
+    ] {
+        let err = invoke_rpc(
+            tenant_id,
+            auth_state.clone(),
+            &minor.token,
+            "nip17_wrap_batch",
+            vec![rumor.clone(), json!([entry])],
+        )
+        .await
+        .expect_err("an object entry cannot add an arbitrary recipient slot");
+
+        assert_rpc_denied(err);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn adult_rpc_nip17_wrap_batch_object_entry_gets_a_notify_proof() {
+    // The control for the minor case above: the same request from an adult
+    // account does get a proof, so its absence there is the minor gate.
+    allow_notify_host();
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let key_manager = FileKeyManager::new().expect("key manager");
+    let adult = setup_account(&pool, tenant_id, &key_manager, false).await;
+    let auth_state = create_test_auth_state(
+        pool.clone(),
+        Arc::new(Box::new(key_manager) as Box<dyn KeyManager>),
+    );
+    let friend = Keys::generate();
+    let rumor = unsigned_dm_json(14, &adult.keys, &[friend.public_key()]);
+
+    let response = invoke_rpc(
+        tenant_id,
+        auth_state,
+        &adult.token,
+        "nip17_wrap_batch",
+        vec![
+            rumor,
+            json!([
+                notify_entry(&friend.public_key()),
+                { "pubkey": adult.keys.public_key().to_hex() },
+            ]),
+        ],
+    )
+    .await
+    .expect("an adult may wrap to anyone");
+
+    let slots = response
+        .result
+        .as_ref()
+        .and_then(Value::as_array)
+        .expect("ordered result slots");
+    let wrap: Event = serde_json::from_value(slots[0]["gift_wrap"].clone()).expect("gift wrap");
+    let proof: Event =
+        serde_json::from_value(slots[0]["notifyProof"].clone()).expect("a signed notify proof");
+    proof.verify().expect("proof verifies");
+    assert_eq!(proof.pubkey, wrap.pubkey);
+    assert_eq!(proof.kind.as_u16(), 27235);
+    assert!(slots[1].get("notifyProof").is_none());
 }
 
 #[tokio::test]
