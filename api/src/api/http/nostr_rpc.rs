@@ -574,24 +574,6 @@ fn batch_operation_outcome(results: &[JsonValue]) -> &'static str {
     }
 }
 
-/// Read the account gate state before a mutating operation.
-///
-/// Cache misses query Postgres and fail closed. Concurrent misses for one account
-/// are coalesced, backend errors are not cached, and local writes remove the
-/// current entry after commit. A load that started before invalidation can still
-/// repopulate its result, so concurrent local writes and changes made on another
-/// instance both remain bounded by [`crate::state::ACCOUNT_STATUS_CACHE_TTL`].
-/// Returns the account's `verified_minor` flag (same row, no extra query) for
-/// the DM containment gate; a missing user row is a refusal, never a default.
-///
-/// `policy` decides whether a non-active status refuses the call.
-/// `AllowSign` is used for `sign_event` (keycast#373): the row is still read, because the
-/// verified_minor gate depends on it, but a suspended or banned account may still
-/// sign. `AllowModerationDm` lets the NIP-17 batch methods through with
-/// `AccountGate::restricted` set so the call site can filter what it returns.
-/// Every other method is `Deny`. Signing is how an account proves it is itself and how its holder exports
-/// and republishes elsewhere. Enforcement governs what Divine hosts — the relay
-/// rejects banned authors on write — not whether the identity can act off Divine.
 /// How a non-active (suspended/banned) account is treated for a given method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestrictedPolicy {
@@ -620,6 +602,25 @@ fn restricted_policy_for_method(method: &str) -> RestrictedPolicy {
     }
 }
 
+/// Read the account gate state before a mutating operation.
+///
+/// Cache misses query Postgres and fail closed. Concurrent misses for one account
+/// are coalesced, backend errors are not cached, and local writes remove the
+/// current entry after commit. A load that started before invalidation can still
+/// repopulate its result, so concurrent local writes and changes made on another
+/// instance both remain bounded by [`crate::state::ACCOUNT_STATUS_CACHE_TTL`].
+/// Returns the account's `verified_minor` flag and restricted state (same row, no
+/// extra query) for the DM containment gate; a missing user row is a refusal,
+/// never a default.
+///
+/// `policy` decides whether a non-active status refuses the call. `Deny` refuses.
+/// `AllowSign` is used for `sign_event` (keycast#373): the row is still read,
+/// because the verified_minor gate depends on it, but a suspended or banned
+/// account may still sign. Signing is how an account proves it is itself and how
+/// its holder exports and republishes elsewhere. Enforcement governs what Divine
+/// hosts (the relay rejects banned authors on write), not whether the identity
+/// can act off Divine. `AllowModerationDm` lets the NIP-17 batch methods through
+/// with `AccountGate::restricted` set so the call site can filter what it returns.
 async fn check_user_status_active(
     cache: &AccountStatusCache,
     pool: &sqlx::PgPool,
