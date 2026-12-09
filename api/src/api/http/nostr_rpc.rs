@@ -698,7 +698,8 @@ async fn check_user_status_active(
                 })
             }
             RestrictedPolicy::AllowModerationDm => {
-                tracing::info!(
+                // Debug, not info: this fires on every inbox poll.
+                tracing::debug!(
                     event = "rpc.moderation_dm_allowed_for_restricted_account",
                     status = %status,
                     "NIP-17 batch call allowed for a restricted account"
@@ -795,9 +796,10 @@ fn http_rpc_outcome_for_status_check(result: &Result<AccountGate, RpcError>) -> 
     }
 }
 
-/// Uniform client-facing message for verified_minor DM gate refusals — matches
-/// the policy-denial message so account state is not leaked through error text.
-const MINOR_DM_DENIED_MSG: &str = "Operation denied by policy";
+/// Uniform client-facing message for DM policy refusals, both the verified_minor
+/// containment gate and the restricted-account send rule. It matches the general
+/// policy-denial message so account state is not leaked through error text.
+const DM_POLICY_DENIED_MSG: &str = "Operation denied by policy";
 
 /// Apply the verified_minor DM containment gate to a sign request
 /// (support-trust-safety#183). The denial detail is logged server-side only.
@@ -814,7 +816,7 @@ fn enforce_minor_dm_sign(
                 reason = %denied,
                 "verified_minor DM sign refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         },
     )
 }
@@ -834,7 +836,7 @@ fn enforce_minor_dm_encrypt(
                 reason = %denied,
                 "verified_minor DM encrypt refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         })
 }
 
@@ -853,7 +855,7 @@ fn enforce_minor_dm_rumor(
                 reason = %denied,
                 "verified_minor NIP-17 rumor refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         })
 }
 
@@ -890,7 +892,7 @@ fn enforce_restricted_dm_send(
             reason = %reason,
             "restricted account NIP-17 send refused"
         );
-        RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+        RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
     })
 }
 
@@ -1778,6 +1780,12 @@ async fn unwrap_gift_wrap_batch(
                 Err(_) => return (idx, error_slot("invalid_event")),
             };
             let unwrapped = match handler.nip17_unwrap_with_seal_kind(event).await {
+                // Decrypting self-encrypted content for a restricted session is
+                // safe. The session can already sign a kind 13 seal as itself
+                // (sign_event stays allowed, keycast#373), so the server may open
+                // content the user encrypted to itself. But nothing is returned
+                // unless it is a valid kind 14 rumor in the moderation
+                // conversation, and every other outcome collapses to `not_allowed`.
                 Ok((gift, seal_kind)) => match &moderation {
                     Some(moderation)
                         if !keycast_core::moderation_dm::restricted_may_read(

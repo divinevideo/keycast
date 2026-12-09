@@ -2757,6 +2757,16 @@ fn dm_rumor(author: &PublicKey, kind: Kind, text: &str, tags: Vec<Tag>) -> Unsig
     rumor
 }
 
+/// A rumor by `author` carrying exactly `tags`, set directly: `EventBuilder`
+/// drops a `p` tag naming the author, and divine-web's shape needs one.
+fn dm_rumor_exact_tags(author: &PublicKey, text: &str, tags: Vec<Tag>) -> UnsignedEvent {
+    let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, text).build(*author);
+    rumor.tags = Tags::from_list(tags);
+    rumor.id = None;
+    rumor.ensure_id();
+    rumor
+}
+
 /// The six-slot batch used by the restricted and active unwrap tests:
 /// 0 moderation -> user; 1 third party -> user; 2 the user's own copy of a
 /// reply to moderation; 3 the user's own copy of a message to the third party;
@@ -2908,6 +2918,81 @@ async fn test_active_user_unwrap_unchanged() {
         );
     }
     assert_eq!(results[5], json!({ "error": "decrypt_failed" }));
+}
+
+/// Gift wrap a moderation -> `user` kind 14 rumor whose seal is NOT kind 13 but
+/// is otherwise valid: signed by moderation, encrypted to `user`, inside a
+/// well-formed kind 1059 from an ephemeral key. Built by hand because
+/// `EventBuilder::gift_wrap` always makes a kind 13 seal.
+fn gift_wrap_with_seal_kind(user: &PublicKey, seal_kind: Kind, text: &str) -> Value {
+    let moderation = test_moderation_keys();
+    let rumor = dm_rumor_exact_tags(&moderation.public_key(), text, vec![Tag::public_key(*user)]);
+    let seal_content = nip44::encrypt(
+        moderation.secret_key(),
+        user,
+        rumor.as_json(),
+        nip44::Version::default(),
+    )
+    .expect("encrypt rumor");
+    let seal = EventBuilder::new(seal_kind, seal_content)
+        .sign_with_keys(moderation)
+        .expect("sign seal");
+    let ephemeral = Keys::generate();
+    let wrap_content = nip44::encrypt(
+        ephemeral.secret_key(),
+        user,
+        seal.as_json(),
+        nip44::Version::default(),
+    )
+    .expect("encrypt seal");
+    let wrap = EventBuilder::new(Kind::GiftWrap, wrap_content)
+        .tag(Tag::public_key(*user))
+        .sign_with_keys(&ephemeral)
+        .expect("sign gift wrap");
+    serde_json::to_value(&wrap).expect("serialize gift wrap")
+}
+
+/// The restricted filter requires a kind 13 seal, and the unwrap hands the real
+/// seal kind to it. A moderation message whose seal is kind 1 (otherwise valid)
+/// opens for an active account, so only the seal kind is what refuses it for a
+/// suspended one.
+#[tokio::test]
+#[serial]
+async fn test_suspended_user_unwrap_refuses_non_seal_kind() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+
+    let active = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
+    let active_user = active.user_keys.public_key();
+    let active_params = vec![
+        gift_wrap_with_seal_kind(&active_user, Kind::TextNote, "not a seal"),
+        gift_wrap_with_seal_kind(&active_user, Kind::Seal, "a seal"),
+    ];
+    let active_results = unwrap_batch_slots(active, tenant_id, active_params).await;
+    assert_eq!(
+        active_results[0]["rumor"]["content"].as_str(),
+        Some("not a seal"),
+        "an active account opens the kind 1 seal, so the wrap is otherwise valid"
+    );
+    assert_eq!(
+        active_results[1]["rumor"]["content"].as_str(),
+        Some("a seal")
+    );
+
+    let account = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
+    suspend_user(&pool, &account.pubkey, tenant_id).await;
+    let user = account.user_keys.public_key();
+    let params = vec![
+        gift_wrap_with_seal_kind(&user, Kind::TextNote, "not a seal"),
+        gift_wrap_with_seal_kind(&user, Kind::Seal, "a seal"),
+    ];
+    let results = unwrap_batch_slots(account, tenant_id, params).await;
+    assert_eq!(results[0], json!({ "error": "not_allowed" }));
+    assert_eq!(
+        results[1]["rumor"]["content"].as_str(),
+        Some("a seal"),
+        "the same message in a kind 13 seal is admitted"
+    );
 }
 
 // ============================================================================
@@ -3136,6 +3221,95 @@ async fn test_suspended_user_reply_to_moderation_wraps() {
     }
 }
 
+/// The rumors Divine clients actually build are accepted for a suspended
+/// account: divine-mobile's `p` = [moderation] plus a `batch` tag, divine-web's
+/// `p` = [user, moderation], and the account's own copy alone with `e` and
+/// `subject` tags.
+#[tokio::test]
+#[serial]
+async fn test_suspended_user_send_accepts_client_shapes() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let account = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
+    suspend_user(&pool, &account.pubkey, tenant_id).await;
+    let user = account.user_keys.public_key();
+    let moderation = test_moderation_keys();
+    let m = moderation.public_key();
+
+    let cases: Vec<(&str, UnsignedEvent, Vec<&Keys>)> = vec![
+        (
+            "mobile shape",
+            dm_rumor_exact_tags(
+                &user,
+                "mobile reply",
+                vec![
+                    Tag::public_key(m),
+                    Tag::custom(TagKind::custom("batch"), ["7d1e0c94a2b3f586".to_string()]),
+                ],
+            ),
+            vec![moderation, &account.user_keys],
+        ),
+        (
+            "web shape",
+            dm_rumor_exact_tags(
+                &user,
+                "web reply",
+                vec![Tag::public_key(user), Tag::public_key(m)],
+            ),
+            vec![moderation, &account.user_keys],
+        ),
+        (
+            "self copy with e and subject",
+            dm_rumor_exact_tags(
+                &user,
+                "self copy",
+                vec![
+                    Tag::public_key(m),
+                    Tag::custom(TagKind::custom("e"), ["e".repeat(64)]),
+                    Tag::custom(TagKind::custom("subject"), ["Appeal".to_string()]),
+                ],
+            ),
+            vec![&account.user_keys],
+        ),
+    ];
+    for (case, rumor, receivers) in cases {
+        let recipients: Vec<String> = receivers
+            .iter()
+            .map(|keys| keys.public_key().to_hex())
+            .collect();
+        let response = invoke_nostr_rpc(
+            create_test_tenant_extractor(tenant_id),
+            account.auth_state.clone(),
+            &format!("Bearer {}", account.token),
+            None,
+            NostrRpcRequest {
+                method: "nip17_wrap_batch".to_string(),
+                params: vec![
+                    serde_json::to_value(&rumor).expect("serialize rumor"),
+                    json!(recipients),
+                ],
+            },
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{case}: expected wraps, got {err:?}"));
+        let results = response
+            .result
+            .as_ref()
+            .and_then(Value::as_array)
+            .expect("result array");
+        assert_eq!(results.len(), receivers.len(), "{case}");
+        for (slot, receiver) in results.iter().zip(receivers) {
+            let gift_wrap: Event = serde_json::from_value(slot["gift_wrap"].clone())
+                .unwrap_or_else(|_| panic!("{case}: slot contains a gift wrap"));
+            let unwrapped = UnwrappedGift::from_gift_wrap(receiver, &gift_wrap)
+                .await
+                .expect("intended recipient unwraps");
+            assert_eq!(unwrapped.rumor.content, rumor.content, "{case}");
+            assert_eq!(unwrapped.rumor.tags, rumor.tags, "{case}");
+        }
+    }
+}
+
 /// A suspended account cannot send anything but a plain reply to moderation.
 /// Each refusal is the uniform 403 and happens before any crypto, so no
 /// activity is recorded for it.
@@ -3186,6 +3360,15 @@ async fn test_suspended_user_wrap_refused_before_crypto() {
                 Kind::PrivateDirectMessage,
                 "reply",
                 vec![Tag::public_key(m), Tag::public_key(t)],
+            )),
+            json!([m.to_hex()]),
+        ),
+        (
+            "self-only p tag",
+            rumor_value(dm_rumor_exact_tags(
+                &user,
+                "reply",
+                vec![Tag::public_key(user)],
             )),
             json!([m.to_hex()]),
         ),

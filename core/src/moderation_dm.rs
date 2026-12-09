@@ -40,12 +40,17 @@ pub enum RestrictedDmDenied {
     RumorKind,
     /// The rumor author is not the account itself.
     Author,
-    /// The `p` tags are not exactly the moderation account (or one is malformed).
+    /// The `p` tags plus the author are not exactly {user, one moderation key}
+    /// (or a `p` tag is malformed).
     PTags,
-    /// A tag outside the `p` / `e` / `subject` allowlist; carries the tag name.
+    /// A tag outside the `p` / `e` / `subject` / `batch` allowlist; carries the
+    /// tag name.
     ForbiddenTag(String),
     /// The recipient list is empty or has a pubkey outside {moderation, user}.
     Recipient,
+    /// The account is itself a moderation key, so "its conversation with
+    /// moderation" would be every conversation.
+    ModerationAccount,
 }
 
 impl std::fmt::Display for RestrictedDmDenied {
@@ -53,9 +58,10 @@ impl std::fmt::Display for RestrictedDmDenied {
         let reason = match self {
             RestrictedDmDenied::RumorKind => "rumor is not kind 14".to_string(),
             RestrictedDmDenied::Author => "rumor author is not the account".to_string(),
-            RestrictedDmDenied::PTags => "p tags are not exactly moderation".to_string(),
+            RestrictedDmDenied::PTags => "p tags are not the moderation conversation".to_string(),
             RestrictedDmDenied::ForbiddenTag(name) => format!("tag not allowed: {name:?}"),
             RestrictedDmDenied::Recipient => "recipient outside moderation and self".to_string(),
+            RestrictedDmDenied::ModerationAccount => "account is a moderation key".to_string(),
         };
         write!(f, "restricted DM gate: {reason}")
     }
@@ -73,6 +79,21 @@ fn parse_p_tags(tags: &[Tag]) -> Option<Vec<PublicKey>> {
     Some(out)
 }
 
+/// Are the participants (rumor `author` plus every `p` tag) exactly {user, one
+/// moderation key}? Duplicates do not matter; a third party anywhere does.
+/// Callers must already have refused a `user` that is itself a moderation key.
+fn is_moderation_conversation(
+    moderation: &[PublicKey],
+    user: &PublicKey,
+    author: &PublicKey,
+    p_tags: &[PublicKey],
+) -> bool {
+    let participants: HashSet<&PublicKey> = std::iter::once(author).chain(p_tags.iter()).collect();
+    moderation
+        .iter()
+        .any(|m| participants.len() == 2 && participants.contains(user) && participants.contains(m))
+}
+
 /// May a restricted `user` be handed this unwrapped rumor?
 ///
 /// Call after the unwrap's own checks (outer and seal signatures, rumor author
@@ -81,7 +102,8 @@ fn parse_p_tags(tags: &[Tag]) -> Option<Vec<PublicKey>> {
 /// the participants (rumor author plus `p` tags) are exactly {user, a
 /// moderation key}. That admits moderation's messages and the user's own copies
 /// of replies to moderation; it refuses group messages that include moderation
-/// and the user's copies of messages to anyone else.
+/// and the user's copies of messages to anyone else. A `user` that is itself a
+/// moderation key is refused outright.
 pub fn restricted_may_read(
     moderation: &[PublicKey],
     user: &PublicKey,
@@ -89,6 +111,9 @@ pub fn restricted_may_read(
     sender: &PublicKey,
     rumor: &UnsignedEvent,
 ) -> bool {
+    if moderation.contains(user) {
+        return false;
+    }
     if seal_kind != Kind::Seal || rumor.kind != Kind::PrivateDirectMessage {
         return false;
     }
@@ -102,26 +127,32 @@ pub fn restricted_may_read(
     let Some(p_tags) = parse_p_tags(rumor.tags.as_slice()) else {
         return false;
     };
-    let participants: HashSet<&PublicKey> = std::iter::once(&rumor.pubkey)
-        .chain(p_tags.iter())
-        .collect();
-    moderation
-        .iter()
-        .any(|m| participants.len() == 2 && participants.contains(user) && participants.contains(m))
+    is_moderation_conversation(moderation, user, &rumor.pubkey, &p_tags)
 }
 
 /// May a restricted `user` wrap and send this rumor to `recipients`?
 ///
-/// Refused unless the rumor is kind 14 authored by the user, its `p` tags are
-/// exactly one moderation key, its tags are only `p`, `e` and `subject`
-/// (report-shaped tags are refused: moderation-service files those as reports),
-/// and `recipients` is a non-empty subset of {moderation, user}.
+/// Refused if the user is itself a moderation key, and otherwise unless the
+/// rumor is kind 14 authored by the user, every `p` tag is well formed and the
+/// participants (author plus `p` tags) are exactly {user, one moderation key},
+/// its tags are only `p`, `e`, `subject` and `batch`, and `recipients` is a
+/// non-empty subset of {moderation, user}.
+///
+/// The participant rule is the one [`restricted_may_read`] uses, so the shapes
+/// Divine clients build pass: divine-mobile sends `p` = [moderation] plus a
+/// `["batch", <id>]` tag, divine-web sends `p` = [user, moderation]. Since the
+/// author is the user, moderation can only enter the set through a `p` tag, so
+/// moderation is always among the `p` tags. Report-shaped tags stay refused:
+/// moderation-service files those as reports.
 pub fn restricted_may_send(
     moderation: &[PublicKey],
     user: &PublicKey,
     rumor: &UnsignedEvent,
     recipients: &[PublicKey],
 ) -> Result<(), RestrictedDmDenied> {
+    if moderation.contains(user) {
+        return Err(RestrictedDmDenied::ModerationAccount);
+    }
     if rumor.kind != Kind::PrivateDirectMessage {
         return Err(RestrictedDmDenied::RumorKind);
     }
@@ -129,13 +160,12 @@ pub fn restricted_may_send(
         return Err(RestrictedDmDenied::Author);
     }
     let p_tags = parse_p_tags(rumor.tags.as_slice()).ok_or(RestrictedDmDenied::PTags)?;
-    let first = p_tags.first().ok_or(RestrictedDmDenied::PTags)?;
-    if !moderation.contains(first) || p_tags.iter().any(|k| k != first) {
+    if !is_moderation_conversation(moderation, user, &rumor.pubkey, &p_tags) {
         return Err(RestrictedDmDenied::PTags);
     }
     for tag in rumor.tags.as_slice() {
         let name = tag.as_slice().first().map(String::as_str).unwrap_or("");
-        if !matches!(name, "p" | "e" | "subject") {
+        if !matches!(name, "p" | "e" | "subject" | "batch") {
             return Err(RestrictedDmDenied::ForbiddenTag(name.to_string()));
         }
     }
@@ -364,14 +394,88 @@ mod tests {
         );
         let extra = rumor(14, &u, vec![p(&m), p(&t)]);
         assert_eq!(send(&x, &extra, &[m]), Err(RestrictedDmDenied::PTags));
-        let self_p = rumor(14, &u, vec![p(&m), p(&u)]);
-        assert_eq!(send(&x, &self_p, &[m]), Err(RestrictedDmDenied::PTags));
+        // Naming the user alongside moderation is the web shape and is allowed
+        // (see send_allows_web_shape); the user alone, or the user with a third
+        // party, is still refused.
+        let self_only = rumor(14, &u, vec![p(&u)]);
+        assert_eq!(send(&x, &self_only, &[m]), Err(RestrictedDmDenied::PTags));
+        let self_and_third = rumor(14, &u, vec![p(&u), p(&m), p(&t)]);
+        assert_eq!(
+            send(&x, &self_and_third, &[m]),
+            Err(RestrictedDmDenied::PTags)
+        );
         let none = rumor(14, &u, vec![]);
         assert_eq!(send(&x, &none, &[m]), Err(RestrictedDmDenied::PTags));
         let wrong = rumor(14, &u, vec![p(&t)]);
         assert_eq!(send(&x, &wrong, &[m]), Err(RestrictedDmDenied::PTags));
         let bad = rumor(14, &u, vec![p(&m), named("p", "nothex")]);
         assert_eq!(send(&x, &bad, &[m]), Err(RestrictedDmDenied::PTags));
+    }
+
+    /// divine-mobile's 1:1 send: `p` = [moderation] plus a `["batch", <id>]` tag.
+    #[test]
+    fn send_allows_mobile_shape() {
+        let x = parties();
+        let (m, u) = (x.moderation.public_key(), x.user.public_key());
+        let r = rumor(14, &u, vec![p(&m), named("batch", "3f9c2a71b8d04e65")]);
+        assert_eq!(send(&x, &r, &[m, u]), Ok(()));
+        assert_eq!(send(&x, &r, &[m]), Ok(()));
+    }
+
+    /// divine-web's send: `p` = [sender, ...recipients], so [user, moderation].
+    #[test]
+    fn send_allows_web_shape() {
+        let x = parties();
+        let (m, u) = (x.moderation.public_key(), x.user.public_key());
+        let r = rumor(14, &u, vec![p(&u), p(&m)]);
+        assert_eq!(send(&x, &r, &[m, u]), Ok(()));
+        assert_eq!(send(&x, &r, &[m]), Ok(()));
+    }
+
+    /// The account's own copy alone (recipients = [user]) is allowed, with an
+    /// `e` reply reference and a `subject`.
+    #[test]
+    fn send_allows_self_copy_with_e_and_subject() {
+        let x = parties();
+        let (m, u) = (x.moderation.public_key(), x.user.public_key());
+        let r = rumor(
+            14,
+            &u,
+            vec![
+                p(&m),
+                named("e", &"d".repeat(64)),
+                named("subject", "Appeal"),
+            ],
+        );
+        assert_eq!(send(&x, &r, &[u]), Ok(()));
+    }
+
+    /// If the restricted account is itself a moderation key, the
+    /// "conversation with moderation" is any conversation, so both rules refuse.
+    #[test]
+    fn read_refuses_when_user_is_moderation() {
+        let x = parties();
+        let (m, t) = (x.moderation.public_key(), x.third.public_key());
+        let r = rumor(14, &t, vec![p(&m)]);
+        assert!(!restricted_may_read(&[m], &m, Kind::Seal, &t, &r));
+        let own = rumor(14, &m, vec![p(&t)]);
+        assert!(!restricted_may_read(&[m], &m, Kind::Seal, &m, &own));
+    }
+
+    #[test]
+    fn send_refuses_when_user_is_moderation() {
+        let x = parties();
+        let (m, t) = (x.moderation.public_key(), x.third.public_key());
+        let r = rumor(14, &m, vec![p(&t)]);
+        assert_eq!(
+            restricted_may_send(&[m], &m, &r, &[m]),
+            Err(RestrictedDmDenied::ModerationAccount)
+        );
+        let to_self = rumor(14, &m, vec![p(&m)]);
+        assert_eq!(
+            restricted_may_send(&[m], &m, &to_self, &[m]),
+            Err(RestrictedDmDenied::ModerationAccount)
+        );
     }
 
     #[test]
