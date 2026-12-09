@@ -12,6 +12,7 @@ pub mod groups;
 pub mod instance;
 pub mod login_attempts;
 pub mod metrics;
+pub mod moderation_dm;
 pub mod nip04;
 pub mod nip44;
 pub mod nip59;

@@ -55,6 +55,16 @@ pub fn gift_wrap_from_seal(receiver: &PublicKey, seal: &Event) -> Result<Event, 
 /// Verifies the seal's signature, which is the only anchor of the sender's
 /// identity. It does not verify the outer wrap's own id and signature.
 pub fn unwrap_gift(keys: &Keys, gift_wrap: &Event) -> Result<UnwrappedGift, GiftUnwrapError> {
+    unwrap_gift_with_seal_kind(keys, gift_wrap).map(|(gift, _)| gift)
+}
+
+/// [`unwrap_gift`], also returning the seal's kind. This does not check that the
+/// seal is kind 13; a caller that needs that (the restricted-account filter in
+/// [`crate::moderation_dm::restricted_may_read`]) checks the returned kind.
+pub fn unwrap_gift_with_seal_kind(
+    keys: &Keys,
+    gift_wrap: &Event,
+) -> Result<(UnwrappedGift, Kind), GiftUnwrapError> {
     if gift_wrap.kind != Kind::GiftWrap {
         return Err(GiftUnwrapError::NotGiftWrap);
     }
@@ -73,10 +83,13 @@ pub fn unwrap_gift(keys: &Keys, gift_wrap: &Event) -> Result<UnwrappedGift, Gift
         return Err(GiftUnwrapError::SenderMismatch);
     }
 
-    Ok(UnwrappedGift {
-        sender: seal.pubkey,
-        rumor,
-    })
+    Ok((
+        UnwrappedGift {
+            sender: seal.pubkey,
+            rumor,
+        },
+        seal.kind,
+    ))
 }
 
 #[cfg(test)]
