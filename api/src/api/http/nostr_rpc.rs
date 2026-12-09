@@ -234,19 +234,19 @@ async fn nostr_rpc_inner(
     // `sign_event` still reads the row, because the verified_minor gate below
     // depends on it, but is not refused on account status (keycast#373).
     let needs_status_check = !matches!(req.method.as_str(), "get_public_key");
-    let verified_minor = if needs_status_check {
-        let deny_when_restricted = req.method.as_str() != "sign_event";
+    let gate = if needs_status_check {
         check_user_status_active(
             &auth_state.state.account_status_cache,
             pool,
             &handler.user_pubkey_hex(),
             tenant_id,
-            deny_when_restricted,
+            restricted_policy_for_method(req.method.as_str()),
         )
         .await?
     } else {
-        false
+        AccountGate::default()
     };
+    let verified_minor = gate.verified_minor;
 
     // Dispatch based on method - all permission checks use cached data (no DB hits)
     let result = match req.method.as_str() {
@@ -332,6 +332,11 @@ async fn nostr_rpc_inner(
         }
 
         "nip17_unwrap_batch" => {
+            // Until the moderation-DM filtering lands, a restricted account is
+            // still refused here, exactly as the `Deny` policy did before.
+            if gate.restricted {
+                return Err(RpcError::AccountSuspended("Account restricted".to_string()));
+            }
             // Size cap keeps the request under axum's 2 MB default body limit and
             // bounds per-request work (mirrors the batch_lookup_users cap precedent).
             if req.params.is_empty() {
@@ -364,6 +369,10 @@ async fn nostr_rpc_inner(
         }
 
         "nip17_wrap_batch" => {
+            // See nip17_unwrap_batch: refuse restricted accounts until filtering lands.
+            if gate.restricted {
+                return Err(RpcError::AccountSuspended("Account restricted".to_string()));
+            }
             let batch = parse_nip17_wrap_batch_params(&req.params)?;
 
             // Common rumor failures invalidate every possible recipient slot,
@@ -575,19 +584,49 @@ fn batch_operation_outcome(results: &[JsonValue]) -> &'static str {
 /// Returns the account's `verified_minor` flag (same row, no extra query) for
 /// the DM containment gate; a missing user row is a refusal, never a default.
 ///
-/// `deny_when_restricted` decides whether a non-active status refuses the call.
-/// It is false for `sign_event` (keycast#373): the row is still read, because the
+/// `policy` decides whether a non-active status refuses the call.
+/// `AllowSign` is used for `sign_event` (keycast#373): the row is still read, because the
 /// verified_minor gate depends on it, but a suspended or banned account may still
-/// sign. Signing is how an account proves it is itself and how its holder exports
+/// sign. `AllowModerationDm` lets the NIP-17 batch methods through with
+/// `AccountGate::restricted` set so the call site can filter what it returns.
+/// Every other method is `Deny`. Signing is how an account proves it is itself and how its holder exports
 /// and republishes elsewhere. Enforcement governs what Divine hosts — the relay
 /// rejects banned authors on write — not whether the identity can act off Divine.
+/// How a non-active (suspended/banned) account is treated for a given method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestrictedPolicy {
+    /// Refuse with 403 "Account restricted".
+    Deny,
+    /// Let `sign_event` through (keycast#373).
+    AllowSign,
+    /// Let the NIP-17 batch methods through; the call site filters on
+    /// `AccountGate::restricted`.
+    AllowModerationDm,
+}
+
+/// Result of the per-request account check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AccountGate {
+    verified_minor: bool,
+    /// The account is suspended or banned (only reachable when the policy allowed it).
+    restricted: bool,
+}
+
+fn restricted_policy_for_method(method: &str) -> RestrictedPolicy {
+    match method {
+        "sign_event" => RestrictedPolicy::AllowSign,
+        "nip17_unwrap_batch" | "nip17_wrap_batch" => RestrictedPolicy::AllowModerationDm,
+        _ => RestrictedPolicy::Deny,
+    }
+}
+
 async fn check_user_status_active(
     cache: &AccountStatusCache,
     pool: &sqlx::PgPool,
     user_pubkey_hex: &str,
     tenant_id: i64,
-    deny_when_restricted: bool,
-) -> Result<bool, RpcError> {
+    policy: RestrictedPolicy,
+) -> Result<AccountGate, RpcError> {
     let status_started = Instant::now();
     METRICS.set_http_rpc_db_pool_state(pool.size(), pool.num_idle() as u32);
     let cache_key = (tenant_id, user_pubkey_hex.to_string());
@@ -631,21 +670,40 @@ async fn check_user_status_active(
         AccountGateState::Present {
             status,
             verified_minor,
-        } if status == "active" => Ok(verified_minor),
+        } if status == "active" => Ok(AccountGate {
+            verified_minor,
+            restricted: false,
+        }),
         AccountGateState::Present {
             status,
             verified_minor,
-        } if !deny_when_restricted => {
-            tracing::info!(
-                event = "rpc.sign_allowed_for_restricted_account",
-                status = %status,
-                "Signing allowed for a restricted account (keycast#373)"
-            );
-            Ok(verified_minor)
-        }
-        AccountGateState::Present { .. } => {
-            Err(RpcError::AccountSuspended("Account restricted".to_string()))
-        }
+        } => match policy {
+            RestrictedPolicy::AllowSign => {
+                tracing::info!(
+                    event = "rpc.sign_allowed_for_restricted_account",
+                    status = %status,
+                    "Signing allowed for a restricted account (keycast#373)"
+                );
+                Ok(AccountGate {
+                    verified_minor,
+                    restricted: true,
+                })
+            }
+            RestrictedPolicy::AllowModerationDm => {
+                tracing::info!(
+                    event = "rpc.moderation_dm_allowed_for_restricted_account",
+                    status = %status,
+                    "NIP-17 batch call allowed for a restricted account"
+                );
+                Ok(AccountGate {
+                    verified_minor,
+                    restricted: true,
+                })
+            }
+            RestrictedPolicy::Deny => {
+                Err(RpcError::AccountSuspended("Account restricted".to_string()))
+            }
+        },
         AccountGateState::Missing => Err(RpcError::Auth(AuthError::InvalidToken)),
     };
 
@@ -719,7 +777,7 @@ pub(crate) async fn invalidate_account_status_cache(
     METRICS.set_http_rpc_account_status_cache_size(cache.entry_count());
 }
 
-fn http_rpc_outcome_for_status_check(result: &Result<bool, RpcError>) -> &'static str {
+fn http_rpc_outcome_for_status_check(result: &Result<AccountGate, RpcError>) -> &'static str {
     match result {
         Ok(_) => "success",
         Err(RpcError::Auth(_)) => "auth_error",

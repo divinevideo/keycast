@@ -2639,6 +2639,93 @@ async fn test_nip17_unwrap_batch_size_cap_rejected() {
     }
 }
 
+/// Guards the RestrictedPolicy refactor: every single-layer crypto method and
+/// sign_canonical stays refused for a restricted account.
+#[tokio::test]
+#[serial]
+async fn test_suspended_user_still_denied_single_layer_crypto() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let (user_keys, pubkey) = create_test_user();
+    let key_manager: Arc<Box<dyn KeyManager>> = Arc::new(Box::new(
+        FileKeyManager::new().expect("Failed to create key manager"),
+    ));
+
+    insert_user(&pool, tenant_id, &pubkey).await;
+    create_personal_key(
+        &pool,
+        tenant_id,
+        &pubkey,
+        &user_keys,
+        key_manager.as_ref().as_ref(),
+    )
+    .await;
+
+    let redirect_origin = format!("https://crypto-suspend-{}.example.com", Uuid::new_v4());
+    let (_auth_id, bunker_pubkey) = create_test_oauth_authorization(
+        &pool,
+        tenant_id,
+        &pubkey,
+        &redirect_origin,
+        None,
+        None,
+        None,
+    )
+    .await;
+    suspend_user(&pool, &pubkey, tenant_id).await;
+
+    let token = build_self_signed_ucan(
+        &user_keys,
+        tenant_id,
+        &redirect_origin,
+        Some(&bunker_pubkey),
+    )
+    .await;
+    let auth_state = create_test_auth_state(pool.clone(), key_manager);
+    let other = Keys::generate().public_key().to_hex();
+
+    let calls: Vec<(&str, Vec<Value>)> = vec![
+        (
+            "nip44_decrypt",
+            vec![Value::String(other.clone()), Value::String("x".into())],
+        ),
+        (
+            "nip44_encrypt",
+            vec![Value::String(other.clone()), Value::String("x".into())],
+        ),
+        (
+            "nip04_decrypt",
+            vec![Value::String(other.clone()), Value::String("x".into())],
+        ),
+        (
+            "sign_canonical",
+            vec![Value::String(
+                STANDARD.encode(creator_binding_payload(&pubkey)),
+            )],
+        ),
+    ];
+    for (method, params) in calls {
+        let err = invoke_nostr_rpc(
+            create_test_tenant_extractor(tenant_id),
+            auth_state.clone(),
+            &format!("Bearer {}", token),
+            None,
+            NostrRpcRequest {
+                method: method.to_string(),
+                params,
+            },
+        )
+        .await
+        .expect_err("restricted account should be denied");
+        match err {
+            RpcError::AccountSuspended(msg) => {
+                assert_eq!(msg, "Account restricted", "method {method}")
+            }
+            other => panic!("{method}: expected AccountSuspended, got: {:?}", other),
+        }
+    }
+}
+
 /// A suspended user is gated out of the unwrap batch by the per-request status
 /// check (same gate as the single mutating methods).
 #[tokio::test]
