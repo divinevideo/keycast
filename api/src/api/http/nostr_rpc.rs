@@ -332,11 +332,6 @@ async fn nostr_rpc_inner(
         }
 
         "nip17_unwrap_batch" => {
-            // Until the moderation-DM filtering lands, a restricted account is
-            // still refused here, exactly as the `Deny` policy did before.
-            if gate.restricted {
-                return Err(RpcError::AccountSuspended("Account restricted".to_string()));
-            }
             // Size cap keeps the request under axum's 2 MB default body limit and
             // bounds per-request work (mirrors the batch_lookup_users cap precedent).
             if req.params.is_empty() {
@@ -359,7 +354,12 @@ async fn nostr_rpc_inner(
             // Server does BOTH gift-wrap decrypt layers internally, so the client
             // makes one call per page instead of 2 sequential RPCs per message.
             let operation_timer = HttpRpcOperationTimer::start(&req.method);
-            let results = unwrap_gift_wrap_batch(&handler, &req.params).await;
+            // A restricted account gets only its conversation with moderation;
+            // every other slot becomes an opaque `not_allowed`.
+            let restricted = gate
+                .restricted
+                .then_some(&*auth_state.state.moderation_pubkeys);
+            let results = unwrap_gift_wrap_batch(&handler, &req.params, restricted).await;
             operation_timer.finish(batch_operation_outcome(&results));
 
             // One coalesced activity log for the whole batch (per-request semantics).
@@ -369,10 +369,6 @@ async fn nostr_rpc_inner(
         }
 
         "nip17_wrap_batch" => {
-            // See nip17_unwrap_batch: refuse restricted accounts until filtering lands.
-            if gate.restricted {
-                return Err(RpcError::AccountSuspended("Account restricted".to_string()));
-            }
             let batch = parse_nip17_wrap_batch_params(&req.params)?;
 
             // Common rumor failures invalidate every possible recipient slot,
@@ -391,6 +387,17 @@ async fn nostr_rpc_inner(
             // handler primitives still recheck validity at each operation.
             if !handler.is_valid() {
                 return Err(RpcError::Auth(AuthError::InvalidToken));
+            }
+
+            // A restricted account may only send a plain reply to moderation.
+            // Checked for the whole request before any encryption.
+            if gate.restricted {
+                enforce_restricted_dm_send(
+                    &handler,
+                    &auth_state.state.moderation_pubkeys,
+                    &batch.rumor,
+                    &batch.recipients,
+                )?;
             }
 
             if verified_minor {
@@ -848,6 +855,43 @@ fn enforce_minor_dm_rumor(
             );
             RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
         })
+}
+
+/// Apply the restricted-account rule to a `nip17_wrap_batch` request: the
+/// whole request is refused unless it is a plain reply to moderation
+/// ([`keycast_core::moderation_dm::restricted_may_send`]). A malformed
+/// recipient refuses the whole request too, so no partial wraps are built. The
+/// reason is logged server-side only; the client gets the uniform policy denial.
+fn enforce_restricted_dm_send(
+    handler: &Arc<HttpRpcHandler>,
+    moderation: &[PublicKey],
+    rumor: &UnsignedEvent,
+    recipients: &[Result<PublicKey, ()>],
+) -> Result<(), RpcError> {
+    let parsed: Option<Vec<PublicKey>> = recipients
+        .iter()
+        .map(|recipient| recipient.as_ref().ok().copied())
+        .collect();
+    let decision = match parsed {
+        None => Err("malformed recipient".to_string()),
+        Some(recipients) => keycast_core::moderation_dm::restricted_may_send(
+            moderation,
+            &handler.public_key(),
+            rumor,
+            &recipients,
+        )
+        .map_err(|denied| denied.to_string()),
+    };
+    decision.map_err(|reason| {
+        tracing::warn!(
+            event = "restricted_dm.send_denied",
+            user_pubkey = %handler.user_pubkey_hex(),
+            kind = rumor.kind.as_u16(),
+            reason = %reason,
+            "restricted account NIP-17 send refused"
+        );
+        RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+    })
 }
 
 mod bunker_authorization {
@@ -1711,20 +1755,46 @@ async fn wrap_gift_wrap_batch(
 /// tasks on it and never floods the blocking pool. Results are reassembled by
 /// index, so the response stays positionally aligned with the request (NIP-17
 /// history is ordered) regardless of completion order.
+///
+/// `restricted` is `Some(moderation keys)` for a suspended or banned account. A
+/// slot is then returned only if
+/// [`keycast_core::moderation_dm::restricted_may_read`] admits it, and every
+/// error slot, whatever its cause, becomes `not_allowed`, so a refusal reveals
+/// nothing about the item.
 async fn unwrap_gift_wrap_batch(
     handler: &Arc<HttpRpcHandler>,
     items: &[JsonValue],
+    restricted: Option<&[PublicKey]>,
 ) -> Vec<JsonValue> {
+    let moderation: Option<Arc<[PublicKey]>> = restricted.map(Arc::from);
     let mut set: tokio::task::JoinSet<(usize, JsonValue)> = tokio::task::JoinSet::new();
     for (idx, item) in items.iter().enumerate() {
         let handler = handler.clone();
         let item = item.clone();
+        let moderation = moderation.clone();
         set.spawn(keycast_core::panic_scope::propagate(async move {
             let event: Event = match serde_json::from_value(item) {
                 Ok(e) => e,
                 Err(_) => return (idx, error_slot("invalid_event")),
             };
-            let slot = match handler.nip17_unwrap(event).await {
+            let unwrapped = match handler.nip17_unwrap_with_seal_kind(event).await {
+                Ok((gift, seal_kind)) => match &moderation {
+                    Some(moderation)
+                        if !keycast_core::moderation_dm::restricted_may_read(
+                            moderation,
+                            &handler.public_key(),
+                            seal_kind,
+                            &gift.sender,
+                            &gift.rumor,
+                        ) =>
+                    {
+                        Err("not_allowed")
+                    }
+                    _ => Ok(gift),
+                },
+                Err(e) => Err(e.code()),
+            };
+            let slot = match unwrapped {
                 Ok(unwrapped) => match serde_json::to_value(&unwrapped.rumor) {
                     Ok(rumor) => serde_json::json!({
                         "rumor": rumor,
@@ -1732,7 +1802,7 @@ async fn unwrap_gift_wrap_batch(
                     }),
                     Err(_) => error_slot("internal"),
                 },
-                Err(e) => error_slot(e.code()),
+                Err(code) => error_slot(code),
             };
             (idx, slot)
         }));
@@ -1745,6 +1815,14 @@ async fn unwrap_gift_wrap_batch(
     while let Some(joined) = set.join_next().await {
         if let Ok((idx, slot)) = joined {
             results[idx] = slot;
+        }
+    }
+    if moderation.is_some() {
+        for slot in results
+            .iter_mut()
+            .filter(|slot| slot.get("error").is_some())
+        {
+            *slot = error_slot("not_allowed");
         }
     }
     results
@@ -2265,7 +2343,7 @@ mod tests {
             senders.push(sender);
         }
 
-        let results = unwrap_gift_wrap_batch(&handler, &items).await;
+        let results = unwrap_gift_wrap_batch(&handler, &items, None).await;
         assert_eq!(results.len(), N, "one ordered slot per input");
 
         for (i, slot) in results.iter().enumerate() {

@@ -144,6 +144,14 @@ fn create_test_tenant_extractor(tenant_id: i64) -> TenantExtractor {
     }))
 }
 
+/// The moderation account these tests hold the key for. Injected into every
+/// test state in place of the production constant, so tests can author
+/// moderation messages.
+fn test_moderation_keys() -> &'static Keys {
+    static KEYS: std::sync::LazyLock<Keys> = std::sync::LazyLock::new(Keys::generate);
+    &KEYS
+}
+
 fn create_test_auth_state(pool: PgPool, key_manager: Arc<Box<dyn KeyManager>>) -> AuthState {
     create_test_auth_state_with_activity_logger(pool, key_manager, ActivityLogger::disabled())
 }
@@ -164,6 +172,7 @@ fn create_test_auth_state_with_activity_logger(
             signer_handlers: None,
             http_handler_cache: new_http_handler_cache(),
             account_status_cache: keycast_api::state::new_account_status_cache(),
+            moderation_pubkeys: vec![test_moderation_keys().public_key()].into(),
             server_keys: Keys::generate(),
             tenant_cache,
             bcrypt: bcrypt.clone(),
@@ -1420,6 +1429,7 @@ async fn test_warm_cache_preload_handler_rejected_after_ucan_expiry() {
                 signer_handlers: None,
                 http_handler_cache: new_http_handler_cache(),
                 account_status_cache: keycast_api::state::new_account_status_cache(),
+                moderation_pubkeys: vec![test_moderation_keys().public_key()].into(),
                 server_keys: server_keys.clone(),
                 tenant_cache,
                 bcrypt: bcrypt.clone(),
@@ -1775,6 +1785,7 @@ async fn test_server_signed_non_preload_redirect_origin_rejected() {
                 signer_handlers: None,
                 http_handler_cache: new_http_handler_cache(),
                 account_status_cache: keycast_api::state::new_account_status_cache(),
+                moderation_pubkeys: vec![test_moderation_keys().public_key()].into(),
                 server_keys: server_keys.clone(),
                 tenant_cache,
                 bcrypt: bcrypt.clone(),
@@ -2726,66 +2737,177 @@ async fn test_suspended_user_still_denied_single_layer_crypto() {
     }
 }
 
-/// A suspended user is gated out of the unwrap batch by the per-request status
-/// check (same gate as the single mutating methods).
-#[tokio::test]
-#[serial]
-async fn test_suspended_user_denied_nip17_unwrap_batch() {
-    let pool = setup_db().await;
-    let tenant_id = create_test_tenant(&pool).await;
-    let (user_keys, pubkey) = create_test_user();
-    let key_manager = FileKeyManager::new().expect("Failed to create key manager");
+/// Gift wrap `rumor` from `sender` to `receiver`, serialized for an RPC param.
+async fn gift_wrap_rumor_param(
+    sender: &Keys,
+    receiver: &PublicKey,
+    mut rumor: UnsignedEvent,
+) -> Value {
+    rumor.ensure_id();
+    let wrap = EventBuilder::gift_wrap(sender, receiver, rumor, Vec::<Tag>::new())
+        .await
+        .expect("gift wrap should build");
+    serde_json::to_value(&wrap).expect("serialize gift wrap")
+}
 
-    insert_user(&pool, tenant_id, &pubkey).await;
-    create_personal_key(&pool, tenant_id, &pubkey, &user_keys, &key_manager).await;
+/// A kind 14 rumor by `author` carrying exactly `tags`.
+fn dm_rumor(author: &PublicKey, kind: Kind, text: &str, tags: Vec<Tag>) -> UnsignedEvent {
+    let mut rumor = EventBuilder::new(kind, text).tags(tags).build(*author);
+    rumor.ensure_id();
+    rumor
+}
 
-    let redirect_origin = format!("https://unwrap-suspend-{}.example.com", Uuid::new_v4());
-    let (_auth_id, bunker_pubkey) = create_test_oauth_authorization(
-        &pool,
-        tenant_id,
-        &pubkey,
-        &redirect_origin,
-        None,
-        None,
-        None,
-    )
-    .await;
-
-    suspend_user(&pool, &pubkey, tenant_id).await;
-
-    let receiver = user_keys.public_key();
-    let sender = Keys::generate();
-    let wrap = gift_wrap_param(&sender, &receiver, "should be gated").await;
-
-    let token = build_self_signed_ucan(
-        &user_keys,
-        tenant_id,
-        &redirect_origin,
-        Some(&bunker_pubkey),
-    )
-    .await;
-    let auth_state = create_test_auth_state(
-        pool.clone(),
-        Arc::new(Box::new(key_manager) as Box<dyn KeyManager>),
+/// The six-slot batch used by the restricted and active unwrap tests:
+/// 0 moderation -> user; 1 third party -> user; 2 the user's own copy of a
+/// reply to moderation; 3 the user's own copy of a message to the third party;
+/// 4 a group message from moderation to the user and the third party; 5 a wrap
+/// addressed to someone else, which fails to decrypt.
+async fn moderation_conversation_batch(user: &Keys, third: &Keys) -> Vec<Value> {
+    let moderation = test_moderation_keys();
+    let (m, u, t) = (
+        moderation.public_key(),
+        user.public_key(),
+        third.public_key(),
     );
+    vec![
+        gift_wrap_param(moderation, &u, "from moderation").await,
+        gift_wrap_param(third, &u, "from a third party").await,
+        gift_wrap_rumor_param(
+            user,
+            &u,
+            dm_rumor(
+                &u,
+                Kind::PrivateDirectMessage,
+                "reply to moderation",
+                vec![Tag::public_key(m)],
+            ),
+        )
+        .await,
+        gift_wrap_rumor_param(
+            user,
+            &u,
+            dm_rumor(
+                &u,
+                Kind::PrivateDirectMessage,
+                "to a third party",
+                vec![Tag::public_key(t)],
+            ),
+        )
+        .await,
+        gift_wrap_rumor_param(
+            moderation,
+            &u,
+            dm_rumor(
+                &m,
+                Kind::PrivateDirectMessage,
+                "group",
+                vec![Tag::public_key(u), Tag::public_key(t)],
+            ),
+        )
+        .await,
+        gift_wrap_param(third, &Keys::generate().public_key(), "not for you").await,
+    ]
+}
 
-    let err = invoke_nostr_rpc(
+async fn unwrap_batch_slots(
+    account: WrapRpcAccount,
+    tenant_id: i64,
+    params: Vec<Value>,
+) -> Vec<Value> {
+    let response = invoke_nostr_rpc(
         create_test_tenant_extractor(tenant_id),
-        auth_state,
-        &format!("Bearer {}", token),
+        account.auth_state,
+        &format!("Bearer {}", account.token),
         None,
         NostrRpcRequest {
             method: "nip17_unwrap_batch".to_string(),
-            params: vec![wrap],
+            params,
         },
     )
     .await
-    .expect_err("suspended user should be denied unwrap batch");
+    .expect("batch unwrap should return slots");
+    response
+        .result
+        .as_ref()
+        .and_then(Value::as_array)
+        .expect("result should be an array")
+        .clone()
+}
 
-    match err {
-        RpcError::AccountSuspended(msg) => assert_eq!(msg, "Account restricted"),
-        other => panic!("expected AccountSuspended, got: {:?}", other),
+/// A suspended account reads only its conversation with moderation: moderation's
+/// messages and its own copies of replies to moderation. Every other slot,
+/// whatever the reason, is exactly `{"error":"not_allowed"}`.
+#[tokio::test]
+#[serial]
+async fn test_suspended_user_reads_only_moderation_conversation() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let account = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
+    suspend_user(&pool, &account.pubkey, tenant_id).await;
+    let third = Keys::generate();
+    let params = moderation_conversation_batch(&account.user_keys, &third).await;
+    let user = account.user_keys.public_key();
+
+    let results = unwrap_batch_slots(account, tenant_id, params).await;
+    assert_eq!(results.len(), 6, "one ordered slot per input");
+
+    assert_eq!(
+        results[0]["sender"].as_str(),
+        Some(test_moderation_keys().public_key().to_hex().as_str())
+    );
+    assert_eq!(
+        results[0]["rumor"]["content"].as_str(),
+        Some("from moderation")
+    );
+    assert_eq!(results[2]["sender"].as_str(), Some(user.to_hex().as_str()));
+    assert_eq!(
+        results[2]["rumor"]["content"].as_str(),
+        Some("reply to moderation")
+    );
+    for idx in [1usize, 3, 4, 5] {
+        assert_eq!(
+            results[idx],
+            json!({ "error": "not_allowed" }),
+            "slot {idx}"
+        );
     }
+}
+
+/// The same batch for an active account returns today's results: every
+/// decryptable slot succeeds and the undecryptable one is `decrypt_failed`.
+#[tokio::test]
+#[serial]
+async fn test_active_user_unwrap_unchanged() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let account = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
+    let third = Keys::generate();
+    let params = moderation_conversation_batch(&account.user_keys, &third).await;
+    let user = account.user_keys.public_key().to_hex();
+    let moderation = test_moderation_keys().public_key().to_hex();
+    let third_hex = third.public_key().to_hex();
+
+    let results = unwrap_batch_slots(account, tenant_id, params).await;
+    assert_eq!(results.len(), 6);
+    for (idx, sender, content) in [
+        (0usize, &moderation, "from moderation"),
+        (1, &third_hex, "from a third party"),
+        (2, &user, "reply to moderation"),
+        (3, &user, "to a third party"),
+        (4, &moderation, "group"),
+    ] {
+        assert_eq!(
+            results[idx]["sender"].as_str(),
+            Some(sender.as_str()),
+            "slot {idx}"
+        );
+        assert_eq!(
+            results[idx]["rumor"]["content"].as_str(),
+            Some(content),
+            "slot {idx}"
+        );
+    }
+    assert_eq!(results[5], json!({ "error": "decrypt_failed" }));
 }
 
 // ============================================================================
@@ -2968,16 +3090,19 @@ async fn test_nip17_wrap_batch_rejects_malformed_common_shape_empty_and_cap() {
     assert!(matches!(over_cap, RpcError::InvalidParams(_)));
 }
 
+/// A suspended account may answer moderation: the reply is wrapped for
+/// moderation and for the account's own copy.
 #[tokio::test]
 #[serial]
-async fn test_suspended_user_denied_nip17_wrap_batch() {
+async fn test_suspended_user_reply_to_moderation_wraps() {
     let pool = setup_db().await;
     let tenant_id = create_test_tenant(&pool).await;
     let account = setup_wrap_rpc_account(&pool, tenant_id, None, None).await;
     suspend_user(&pool, &account.pubkey, tenant_id).await;
-    let recipient = Keys::generate();
+    let moderation = test_moderation_keys();
+    let reply = wrap_rumor_param(&account.user_keys, &moderation.public_key(), "my reply");
 
-    let err = invoke_nostr_rpc(
+    let response = invoke_nostr_rpc(
         create_test_tenant_extractor(tenant_id),
         account.auth_state,
         &format!("Bearer {}", account.token),
@@ -2985,18 +3110,176 @@ async fn test_suspended_user_denied_nip17_wrap_batch() {
         NostrRpcRequest {
             method: "nip17_wrap_batch".to_string(),
             params: vec![
-                wrap_rumor_param(&account.user_keys, &recipient.public_key(), "restricted"),
-                json!([recipient.public_key().to_hex()]),
+                reply,
+                json!([moderation.public_key().to_hex(), account.pubkey]),
             ],
         },
     )
     .await
-    .expect_err("suspended user cannot wrap a batch");
+    .expect("a reply to moderation wraps");
 
-    match err {
-        RpcError::AccountSuspended(msg) => assert_eq!(msg, "Account restricted"),
-        other => panic!("expected AccountSuspended, got: {other:?}"),
+    let results = response
+        .result
+        .as_ref()
+        .and_then(Value::as_array)
+        .expect("result array");
+    assert_eq!(results.len(), 2);
+    for (idx, receiver) in [(0usize, moderation), (1usize, &account.user_keys)] {
+        assert_gift_wrap_has_recipient_p_tag(&results[idx], &receiver.public_key());
+        let gift_wrap: Event = serde_json::from_value(results[idx]["gift_wrap"].clone())
+            .expect("slot contains a gift wrap");
+        let unwrapped = UnwrappedGift::from_gift_wrap(receiver, &gift_wrap)
+            .await
+            .expect("intended recipient unwraps");
+        assert_eq!(unwrapped.sender, account.user_keys.public_key());
+        assert_eq!(unwrapped.rumor.content, "my reply");
     }
+}
+
+/// A suspended account cannot send anything but a plain reply to moderation.
+/// Each refusal is the uniform 403 and happens before any crypto, so no
+/// activity is recorded for it.
+#[tokio::test]
+#[serial]
+async fn test_suspended_user_wrap_refused_before_crypto() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let (activity_logger, activity_worker) =
+        ActivityLogger::with_config(pool.clone(), 16, std::time::Duration::from_millis(10), 16);
+    let activity_shutdown = Arc::new(tokio::sync::Notify::new());
+    let activity_worker_shutdown = activity_shutdown.clone();
+    let activity_worker = tokio::spawn(async move {
+        activity_worker
+            .run_until_shutdown(activity_worker_shutdown)
+            .await;
+    });
+    let account =
+        setup_wrap_rpc_account_with_activity_logger(&pool, tenant_id, None, None, activity_logger)
+            .await;
+    suspend_user(&pool, &account.pubkey, tenant_id).await;
+    let user = account.user_keys.public_key();
+    let m = test_moderation_keys().public_key();
+    let t = Keys::generate().public_key();
+    let rumor_value = |rumor: UnsignedEvent| serde_json::to_value(rumor).expect("serialize rumor");
+    let plain = dm_rumor(
+        &user,
+        Kind::PrivateDirectMessage,
+        "reply",
+        vec![Tag::public_key(m)],
+    );
+
+    let cases: Vec<(&str, Value, Value)> = vec![
+        (
+            "third-party recipient",
+            rumor_value(plain.clone()),
+            json!([m.to_hex(), t.to_hex()]),
+        ),
+        (
+            "malformed recipient",
+            rumor_value(plain.clone()),
+            json!([m.to_hex(), "not-a-recipient"]),
+        ),
+        (
+            "extra p tag",
+            rumor_value(dm_rumor(
+                &user,
+                Kind::PrivateDirectMessage,
+                "reply",
+                vec![Tag::public_key(m), Tag::public_key(t)],
+            )),
+            json!([m.to_hex()]),
+        ),
+        (
+            "report_type tag",
+            rumor_value(dm_rumor(
+                &user,
+                Kind::PrivateDirectMessage,
+                "reply",
+                vec![
+                    Tag::public_key(m),
+                    Tag::custom(TagKind::custom("report_type"), ["spam".to_string()]),
+                ],
+            )),
+            json!([m.to_hex()]),
+        ),
+        (
+            "kind 15",
+            rumor_value(dm_rumor(
+                &user,
+                Kind::from(15),
+                "file",
+                vec![Tag::public_key(m)],
+            )),
+            json!([m.to_hex()]),
+        ),
+    ];
+    for (case, rumor, recipients) in cases {
+        let err = invoke_nostr_rpc(
+            create_test_tenant_extractor(tenant_id),
+            account.auth_state.clone(),
+            &format!("Bearer {}", account.token),
+            None,
+            NostrRpcRequest {
+                method: "nip17_wrap_batch".to_string(),
+                params: vec![rumor, recipients],
+            },
+        )
+        .await
+        .expect_err(case);
+        match err {
+            RpcError::Auth(AuthError::Forbidden(msg)) => {
+                assert_eq!(msg, "Operation denied by policy", "{case}")
+            }
+            other => panic!("{case}: expected Forbidden, got: {other:?}"),
+        }
+    }
+
+    // One allowed reply afterwards: once the logger has written it, the count
+    // must be exactly one, so none of the refusals above recorded activity.
+    invoke_nostr_rpc(
+        create_test_tenant_extractor(tenant_id),
+        account.auth_state.clone(),
+        &format!("Bearer {}", account.token),
+        None,
+        NostrRpcRequest {
+            method: "nip17_wrap_batch".to_string(),
+            params: vec![rumor_value(plain), json!([m.to_hex()])],
+        },
+    )
+    .await
+    .expect("allowed reply wraps");
+    let mut activity_count = 0;
+    for _ in 0..100 {
+        activity_count = sqlx::query_scalar::<_, i32>(
+            "SELECT activity_count FROM oauth_authorizations WHERE id = $1",
+        )
+        .bind(account.auth_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read activity count");
+        if activity_count >= 1 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let activity_count_settled = sqlx::query_scalar::<_, i32>(
+        "SELECT activity_count FROM oauth_authorizations WHERE id = $1",
+    )
+    .bind(account.auth_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read activity count");
+    assert_eq!(activity_count, 1, "refused calls record no activity");
+    assert_eq!(
+        activity_count_settled, 1,
+        "refused calls record no activity"
+    );
+
+    activity_shutdown.notify_one();
+    activity_worker
+        .await
+        .expect("activity worker exits after shutdown");
 }
 
 #[tokio::test]

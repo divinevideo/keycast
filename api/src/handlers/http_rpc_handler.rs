@@ -598,6 +598,17 @@ impl HttpRpcHandler {
     /// concurrent unwrap crypto so a burst of large batches cannot crowd signing
     /// off the shared blocking pool.
     pub async fn nip17_unwrap(&self, gift_wrap: Event) -> Result<UnwrappedGift, UnwrapError> {
+        self.nip17_unwrap_with_seal_kind(gift_wrap)
+            .await
+            .map(|(gift, _)| gift)
+    }
+
+    /// [`Self::nip17_unwrap`], also returning the seal's kind so the
+    /// restricted-account filter can require kind 13 without decrypting again.
+    pub async fn nip17_unwrap_with_seal_kind(
+        &self,
+        gift_wrap: Event,
+    ) -> Result<(UnwrappedGift, Kind), UnwrapError> {
         if !self.is_valid() {
             return Err(UnwrapError::AuthorizationInvalid);
         }
@@ -624,8 +635,8 @@ impl HttpRpcHandler {
             // process-wide static is never closed, so this branch is unreachable.
             .map_err(|_| UnwrapError::Internal)?;
 
-        let unwrapped = keycast_core::panic_scope::spawn_blocking(
-            move || -> Result<UnwrappedGift, UnwrapError> {
+        let (unwrapped, seal_kind) = keycast_core::panic_scope::spawn_blocking(
+            move || -> Result<(UnwrappedGift, Kind), UnwrapError> {
                 // Hold the global crypto permit for the lifetime of this blocking
                 // closure; it releases on return, i.e. when the crypto truly completes.
                 let _permit = permit;
@@ -636,17 +647,19 @@ impl HttpRpcHandler {
                     .verify()
                     .map_err(|_| UnwrapError::InvalidWrapSignature)?;
 
-                keycast_core::nip59::unwrap_gift(&keys, &gift_wrap).map_err(|e| match e {
-                    // Defensive/unreachable: the kind gate above already rejects
-                    // non-gift-wraps before we get here, so unwrap_gift's own
-                    // kind check never fires. Mapped anyway for exhaustiveness.
-                    GiftUnwrapError::NotGiftWrap => UnwrapError::NotGiftWrap,
-                    GiftUnwrapError::SenderMismatch => UnwrapError::SenderMismatch,
-                    // Decrypt (wrong recipient, a payload over the NIP-44 bound) and
-                    // InvalidEvent (malformed seal/rumor json) both surface as a decrypt
-                    // failure to the client.
-                    GiftUnwrapError::Decrypt(_) | GiftUnwrapError::InvalidEvent(_) => {
-                        UnwrapError::DecryptFailed
+                keycast_core::nip59::unwrap_gift_with_seal_kind(&keys, &gift_wrap).map_err(|e| {
+                    match e {
+                        // Defensive/unreachable: the kind gate above already rejects
+                        // non-gift-wraps before we get here, so unwrap_gift's own
+                        // kind check never fires. Mapped anyway for exhaustiveness.
+                        GiftUnwrapError::NotGiftWrap => UnwrapError::NotGiftWrap,
+                        GiftUnwrapError::SenderMismatch => UnwrapError::SenderMismatch,
+                        // Decrypt (wrong recipient, a payload over the NIP-44 bound) and
+                        // InvalidEvent (malformed seal/rumor json) both surface as a decrypt
+                        // failure to the client.
+                        GiftUnwrapError::Decrypt(_) | GiftUnwrapError::InvalidEvent(_) => {
+                            UnwrapError::DecryptFailed
+                        }
                     }
                 })
             },
@@ -660,7 +673,7 @@ impl HttpRpcHandler {
         self.validate_decrypt_permission(&unwrapped.rumor.content, &unwrapped.sender)
             .map_err(|_| UnwrapError::PermissionDenied)?;
 
-        Ok(unwrapped)
+        Ok((unwrapped, seal_kind))
     }
 
     /// Encrypt plaintext using NIP-04 after checking validity and permissions

@@ -54,7 +54,7 @@ impl std::fmt::Display for RestrictedDmDenied {
             RestrictedDmDenied::RumorKind => "rumor is not kind 14".to_string(),
             RestrictedDmDenied::Author => "rumor author is not the account".to_string(),
             RestrictedDmDenied::PTags => "p tags are not exactly moderation".to_string(),
-            RestrictedDmDenied::ForbiddenTag(name) => format!("tag not allowed: {name}"),
+            RestrictedDmDenied::ForbiddenTag(name) => format!("tag not allowed: {name:?}"),
             RestrictedDmDenied::Recipient => "recipient outside moderation and self".to_string(),
         };
         write!(f, "restricted DM gate: {reason}")
