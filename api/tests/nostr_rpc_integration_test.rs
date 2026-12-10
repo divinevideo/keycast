@@ -2189,6 +2189,7 @@ async fn account_status_cache_removes_the_warm_pool_dependency() {
             reason: Some("cache invalidation test".to_string()),
             actor: None,
             expected_status: None,
+            expected_status_version: None,
         }),
     )
     .await
@@ -2220,6 +2221,7 @@ async fn account_status_cache_removes_the_warm_pool_dependency() {
             reason: None,
             actor: None,
             expected_status: None,
+            expected_status_version: None,
         }),
     )
     .await
