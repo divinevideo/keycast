@@ -1592,6 +1592,62 @@ async fn test_expected_version_resuspend_race_conflicts() {
     assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
 }
 
+/// The same race during a rolling deploy: the migration has run, but the
+/// re-suspend is served by an instance from before `status_version`, whose
+/// statement does not bump the counter. It must still move, so the reactivation
+/// holding the earlier version loses.
+#[tokio::test]
+async fn test_expected_version_resuspend_by_old_instance_conflicts() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let read = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    let stale = read["status_version"].as_i64().unwrap();
+
+    // The statement set_user_status_if ran before the column existed.
+    let resuspended = sqlx::query(
+        "WITH old AS (SELECT status, suspended_at FROM users WHERE pubkey = $5 AND tenant_id = $6) \
+         UPDATE users SET status = $1, suspended_reason = $2, \
+           suspended_at = CASE WHEN $1 = 'active' THEN NULL \
+                               WHEN users.suspended_at IS NOT NULL THEN users.suspended_at \
+                               ELSE $3 END, \
+           updated_at = $4 \
+         WHERE pubkey = $5 AND tenant_id = $6 AND ($7::text IS NULL OR status = $7) \
+         RETURNING (SELECT status FROM old), users.status, users.suspended_reason, users.suspended_at",
+    )
+    .bind("suspended")
+    .bind("moderation")
+    .bind(Utc::now())
+    .bind(Utc::now())
+    .bind(&pubkey)
+    .bind(TENANT_ID)
+    .bind(None::<&str>)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resuspended.len(), 1);
+    let before = read_version_row(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "suspended",
+            "expected_status_version": stale
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    let after = read_version_row(&pool, &pubkey).await;
+    assert_eq!(after, before);
+    assert_eq!(after.0, "suspended");
+    assert_eq!(after.1, stale + 1);
+}
+
 /// A 409 on a stale version wrote nothing, so a warm cache entry survives it.
 #[tokio::test]
 async fn test_expected_version_mismatch_keeps_cache_entry() {
@@ -1762,8 +1818,7 @@ async fn test_expected_version_lift_waiting_on_a_resuspend_loses_to_it() {
         .fetch_one(&mut *resuspend)
         .await
         .unwrap();
-    // The explicit bump, as the repository does: a same-status raw UPDATE is
-    // not a transition the trigger counts.
+    // The explicit bump, as the repository writes it.
     sqlx::query(
         "UPDATE users SET status = 'suspended', suspended_reason = 'moderation', \
          status_version = status_version + 1 \

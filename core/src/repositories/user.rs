@@ -1646,9 +1646,9 @@ impl UserRepository {
         // When setting to active, clear suspended_at. When restricting, preserve existing
         // suspended_at if already set (escalation), otherwise set it now.
         // `$7 IS NULL OR status = $7` and `$8 IS NULL OR status_version = $8` keep
-        // the unconditional path unchanged. The explicit `status_version` bump is
-        // what counts a same-status write; the table's trigger only counts a real
-        // status change, and stands down when the statement bumps it itself.
+        // the unconditional path unchanged. The table's trigger counts status
+        // writes that do not bump `status_version` (an instance from before the
+        // column existed), and stands down for this statement's explicit bump.
         //
         // The preserve reads the row's own `users.suspended_at`, not the `old` CTE:
         // under READ COMMITTED an UPDATE that waited on a concurrent writer's row
@@ -6118,9 +6118,9 @@ mod tests {
         assert_eq!(read_status_version_row(&pool, &pubkey).await.1, current + 1);
     }
 
-    /// The trigger is a backstop for status writes that bypass the repository. A
-    /// same-status raw write does not move the counter: same-status writes rely on
-    /// the repository's explicit bump.
+    /// The trigger counts a status write that does not bump the counter itself,
+    /// same-status writes included: during a rolling deploy an instance from
+    /// before this column re-suspends with exactly such a statement.
     #[tokio::test]
     async fn test_raw_status_update_bumped_by_trigger() {
         let pool = setup_pool().await;
@@ -6147,8 +6147,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_status_version_row(&pool, &pubkey).await.1,
-            2,
-            "a same-status raw write is not a transition the trigger counts"
+            3,
+            "a same-status raw write must move the counter too"
         );
     }
 }
