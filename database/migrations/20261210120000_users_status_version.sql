@@ -11,6 +11,11 @@
 -- counter explicitly on every write it applies, same-status writes included.
 -- The trigger below is only a backstop for writes that bypass the repository:
 -- it counts a real status change, and cannot see a same-status write.
+
+-- The ALTER needs an ACCESS EXCLUSIVE lock on users. Give up rather than queue
+-- every later read of the table behind a transaction that is still open.
+SET LOCAL lock_timeout = '5s';
+
 ALTER TABLE public.users ADD COLUMN status_version BIGINT NOT NULL DEFAULT 0;
 
 CREATE FUNCTION public.bump_users_status_version() RETURNS trigger
