@@ -36,7 +36,10 @@
         "signer/**",
         "keycast/**",
         "cluster-hashring/**",
-        "database/**"
+        "database/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "rust-toolchain.toml"
       ],
       "description": "Rust 1.93.0 toolchain, Postgres/Redis services, offline Cargo checks, and security boundaries for keycast."
     }
