@@ -1,0 +1,50 @@
+{
+  "stack": "rust",
+  "instance": "standard-4",
+  "setup": [
+    "rustup toolchain install 1.93.0 --profile minimal --component rustfmt --component clippy",
+    "cargo fetch --locked"
+  ],
+  "services": [
+    "postgres",
+    "redis"
+  ],
+  "checks": [
+    {
+      "name": "fmt",
+      "command": "cargo fmt --all -- --check",
+      "timeoutMs": 120000
+    },
+    {
+      "name": "clippy",
+      "command": "cargo clippy --workspace --all-targets --all-features --offline -- -D warnings -A deprecated",
+      "timeoutMs": 600000
+    },
+    {
+      "name": "test",
+      "command": "cargo test --workspace --offline --lib",
+      "kind": "unit",
+      "timeoutMs": 600000
+    }
+  ],
+  "rules": [
+    {
+      "path": ".coding-box/rules.md",
+      "paths": [
+        "api/**",
+        "core/**",
+        "signer/**",
+        "keycast/**",
+        "cluster-hashring/**",
+        "database/**"
+      ],
+      "description": "Rust 1.93.0 toolchain, Postgres/Redis services, offline Cargo checks, and security boundaries for keycast."
+    }
+  ],
+  "protectedTestPaths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "database/migrations/**"
+  ]
+}
