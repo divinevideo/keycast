@@ -1739,3 +1739,72 @@ async fn test_unrelated_write_does_not_refuse_reactivation() {
     assert_eq!(code, StatusCode::OK, "unexpected body: {body}");
     assert_eq!(body["status_version"], serde_json::json!(version + 1));
 }
+
+/// The re-suspend race forced deterministically: a moderator's re-suspend
+/// holds the row lock (status stays "suspended", counter moves) while the
+/// reactivation `{active, expected suspended, expected_status_version v}`
+/// waits on it. When the re-suspend commits, the reactivation re-checks the
+/// committed row, sees the counter moved, and answers 409; the re-suspend
+/// stands. A read-then-write implementation would read v before the lock and
+/// overwrite the re-suspend once it is released.
+#[tokio::test]
+async fn test_expected_version_lift_waiting_on_a_resuspend_loses_to_it() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let read = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    let version = read["status_version"].as_i64().unwrap();
+
+    let mut resuspend = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *resuspend)
+        .await
+        .unwrap();
+    // The explicit bump, as the repository does: a same-status raw UPDATE is
+    // not a transition the trigger counts.
+    sqlx::query(
+        "UPDATE users SET status = 'suspended', suspended_reason = 'moderation', \
+         status_version = status_version + 1 \
+         WHERE pubkey = $1 AND tenant_id = $2",
+    )
+    .bind(&pubkey)
+    .bind(TENANT_ID)
+    .execute(&mut *resuspend)
+    .await
+    .unwrap();
+
+    let lift = tokio::spawn({
+        let pool = pool.clone();
+        let pubkey = pubkey.clone();
+        async move {
+            put_status(
+                &pool,
+                &pubkey,
+                serde_json::json!({
+                    "status": "active",
+                    "expected_status": "suspended",
+                    "expected_status_version": version
+                }),
+            )
+            .await
+        }
+    });
+    wait_until_blocked_by(&pool, blocker_pid, &lift).await;
+    resuspend.commit().await.unwrap();
+
+    let (code, body) = lift.await.unwrap();
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("status_mismatch:"),
+        "unexpected body: {body}"
+    );
+    let (status, status_version, _) = read_version_row(&pool, &pubkey).await;
+    assert_eq!(status, "suspended");
+    assert_eq!(status_version, version + 1);
+    assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
+}
