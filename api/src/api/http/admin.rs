@@ -2519,6 +2519,7 @@ pub async fn get_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version: _,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2613,15 +2614,17 @@ pub async fn set_user_status_admin(
     } else {
         reason_clean.as_deref()
     };
-    let Some((old_status, updated_status, suspended_reason, suspended_at)) = user_repo
-        .set_user_status_if(
-            &pubkey,
-            tenant_id,
-            &status,
-            reason,
-            expected_status.as_ref(),
-        )
-        .await?
+    let Some((old_status, updated_status, suspended_reason, suspended_at, _status_version)) =
+        user_repo
+            .set_user_status_if(
+                &pubkey,
+                tenant_id,
+                &status,
+                reason,
+                expected_status.as_ref(),
+                None,
+            )
+            .await?
     else {
         // Precondition failed: nothing was written, so no cache invalidation,
         // audit row or status-change log. The caller re-reads and decides.
@@ -2884,6 +2887,7 @@ pub async fn clear_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version: _,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2985,6 +2989,7 @@ pub async fn set_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version: _,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
