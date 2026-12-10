@@ -2653,7 +2653,9 @@ pub async fn set_user_status_admin(
         // Precondition failed: nothing was written, so no cache invalidation,
         // audit row or status-change log. The caller re-reads and decides.
         return Err(ApiError::conflict(if expected_status_version.is_some() {
-            "status_mismatch: account status changed since expected_status_version"
+            // Either precondition may be the one that failed, and the status
+            // itself may not have changed.
+            "status_mismatch: expected_status or expected_status_version does not match the account"
         } else {
             "status_mismatch: account status is not the expected_status"
         }));

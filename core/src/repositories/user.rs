@@ -6151,4 +6151,36 @@ mod tests {
             "a same-status raw write must move the counter too"
         );
     }
+
+    /// The version does not replace the status check: a current version with a
+    /// wrong `expected` status still writes nothing.
+    #[tokio::test]
+    async fn test_current_version_with_wrong_expected_status_writes_nothing() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        let (_, _, _, _, current) = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        let before = read_status_version_row(&pool, &pubkey).await;
+
+        let result = repo
+            .set_user_status_if(
+                &pubkey,
+                1,
+                &UserStatus::Active,
+                None,
+                Some(&UserStatus::Banned),
+                Some(current),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            result.is_none(),
+            "a wrong expected status must write nothing"
+        );
+        assert_eq!(read_status_version_row(&pool, &pubkey).await, before);
+    }
 }

@@ -1049,12 +1049,9 @@ async fn test_expected_status_mismatch_conflicts_and_changes_nothing() {
     .await;
 
     assert_eq!(code, StatusCode::CONFLICT);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("status_mismatch"),
-        "unexpected body: {body}"
+    assert_eq!(
+        body["error"],
+        "status_mismatch: account status is not the expected_status"
     );
     let (status, reason, suspended_at): (String, Option<String>, Option<chrono::DateTime<Utc>>) =
         sqlx::query_as(
@@ -1646,6 +1643,37 @@ async fn test_expected_version_resuspend_by_old_instance_conflicts() {
     assert_eq!(after, before);
     assert_eq!(after.0, "suspended");
     assert_eq!(after.1, stale + 1);
+}
+
+/// A current version does not excuse a wrong expected_status: 409, nothing
+/// written. The message must not claim the status changed, because it did not.
+#[tokio::test]
+async fn test_expected_version_current_with_wrong_expected_status_conflicts() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let before = read_version_row(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "banned",
+            "expected_status_version": before.1
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    assert_eq!(
+        body["error"],
+        "status_mismatch: expected_status or expected_status_version does not match the account"
+    );
+    assert_eq!(read_version_row(&pool, &pubkey).await, before);
+    assert_eq!(before.0, "suspended");
 }
 
 /// A 409 on a stale version wrote nothing, so a warm cache entry survives it.
