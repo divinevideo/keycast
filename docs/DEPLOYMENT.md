@@ -203,6 +203,53 @@ gcloud run services update keycast \
   --project=openvine-co
 ```
 
+### Deploying an existing image from GitHub Actions
+
+`.github/workflows/cloudrun-deploy.yaml` deploys an image that is already in the image repository. It builds nothing. It runs on a `cloudrun-deploy` repository dispatch or a manual run from `main`, and only one run proceeds at a time. It stays inactive until the repository variables listed at the top of the workflow file are set: without them the run stops in its first step and names the missing ones.
+
+| Field | Meaning |
+|---|---|
+| `tag` | Required. Commit SHA tag to deploy, 7 to 40 lowercase hex characters. It must exist in the repository named by `CLOUDRUN_IMAGE_REPOSITORY`. |
+| `expected_current_tag` | Optional. The run stops, changing nothing, unless the revision serving traffic runs this commit. |
+| `skip_migrations` | Optional. Skips the migration job. |
+| `rollback` | Optional, dispatch payload only. Also skips the migration job. |
+| `correlation_id` | Optional. Echoed into the run summary. |
+| `application`, `image`, `environment` | Optional, dispatch payload only. When present they must be `keycast`, `keycast`, and `production`. |
+
+`scripts/cloudrun-deploy.sh` does the work:
+
+1. Reads the request from the GitHub event file and checks every field and variable against a strict pattern.
+2. Reads the service once. The run stops if the service carries a Binary Authorization breakglass annotation (the migration job is checked the same way before it is pinned), a rollout is in progress, traffic is split, a traffic change is pending (tagged routes included), or traffic is pinned to a named revision.
+3. Applies `expected_current_tag` to the revision serving 100% of traffic. It passes when the serving image tag starts with that commit (`<sha>` or the Cloud Build `<sha>-<build-id>` form), or when the tag resolves to the serving digest.
+4. Stops unless the service's last rollout succeeded and its revision is the one serving. After a failed rollout the service can hold settings that never took effect, and writing it back with a new image could put them into service.
+5. Stops if an earlier execution of the migration job has not finished. This applies to runs that skip migrations too.
+6. Resolves `tag` to its digest and uses the digest from then on.
+7. Writes the workflow's migration job back with the image set to that digest and a new execution token, which makes Cloud Run start an execution as part of the same write. Cloud Run rejects the write if the job changed since it was read, so the execution runs exactly the job that was checked. Waits for that execution, then confirms it succeeded and ran that digest. A failed or unfinished migration stops the run before the service is touched.
+8. Replaces the service with the copy read in step 2, changed only in its image. Env vars, secrets, scaling, concurrency, and network and database attachments are sent back exactly as read. The request carries that copy's resource version, so Cloud Run rejects it if anything changed the service after step 2. The guard and the write therefore cannot be separated by another release.
+9. Waits for the rollout, confirms the serving revision runs the requested digest, and requests `/health` and `/healthz/ready` on the service URL, each of which must answer 200. The run fails if anything else changes the service between the update and the end of the health requests.
+
+Setup requirements:
+
+- `CLOUDRUN_MIGRATE_JOB` must name a migration job that only this workflow executes. Create it as a copy of the job `bun run deploy` uses, with its image pinned to a digest. The workflow re-pins the job to each release and leaves it there. It refuses a job whose image is a mutable tag such as `latest`, because pinning the job that `bun run deploy` executes would make that path run old migrations.
+- Images must be published to `CLOUDRUN_IMAGE_REPOSITORY` under a bare commit SHA tag. `bun run deploy` publishes `<sha>-<build-id>` tags, which this workflow cannot select. Roll back to one of those with the commands under [Production rollback](#production-rollback).
+- The values of the repository variables appear in the public run logs. The identity provider must only trust this workflow: restrict it to this repository, the `main` branch, and this workflow file, because other workflows in the repository can also request identity tokens. The `main` check in the workflow file is a convenience, not a security boundary.
+
+Things to know before relying on it:
+
+- After a manual rollback that pins traffic to a named revision, the workflow stops until a person has deployed the wanted image and routed traffic to the latest revision again. It does not undo a pin: the latest ready revision may be the one that was rolled back from.
+- After any failed rollout, including one started by this workflow, the workflow stops until a person has reconciled the service. The earlier revision keeps serving in that state.
+- Revisions that are only reachable through a traffic tag URL keep answering requests on that URL. A migration has to stay compatible with those revisions too, not only with the one serving the main URL.
+- The health requests go to the service URL and do not show which revision answered. For a short time after a rollout, a request can still reach the previous revision. When deploy-time health checks are enabled on the service, Cloud Run waits for the new revision to pass its startup probe before the rollout is ready. Keep them enabled: without them, a ready rollout does not show that the new revision started.
+- The run log and summary show revision names and image digests. They do not show the image reference of the revision found serving.
+- After cancelling a run, or after one times out, look at the migration job's executions before dispatching again. The next run stops if it sees an unfinished execution, but an execution that was being submitted at the moment of cancellation may not be listed yet.
+- Skipping migrations does not make an older image compatible with the current schema. Roll back only to a tag that works with the schema as it is now. A migration that drops or renames a column the older code reads makes that tag unsafe, and the workflow cannot detect that.
+- Roll back with `skip_migrations` or `rollback` set. An older image does not contain the newer migrations, so its migration run fails and stops the deploy.
+- Migrations run before the service update and are not undone. When a later step stops the run, including a service update rejected because something else released first, the schema has already moved. Whatever is serving then has to work with it, so every migration must stay compatible with the revision serving before the deploy. Running the workflow again for the same tag skips the applied migrations.
+- Do not run this workflow and `bun run deploy` at the same time. Each one serialises only its own runs, and both migrate the same database.
+- The run log is public, so output from the migration job commands and API error bodies are not printed. Look in the job execution logs and the service revision logs for the detail.
+- A failed smoke test fails the run and leaves the new revision serving. The workflow never rolls back by itself.
+- The new revision copies the live service configuration. It does not apply settings from `cloudbuild.yaml`, so a change to env vars or flags there still needs `bun run deploy`.
+
 ### Production logs
 
 ```bash

@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Fake curl for cloudrun-deploy-test.sh.
+#
+# A GET is a smoke test: the URL is logged and the exit code is as told.
+# A PUT is a Cloud Run service or job replace. Like the real API it answers
+# 409 unless the body carries the resource's current metadata.resourceVersion.
+# Arguments are logged so the test can check that no token reaches them.
+set -euo pipefail
+
+state=${FAKE_STATE:?}
+printf '%s\n' "$*" >>"$state/curl-args.log"
+
+method=GET
+body=""
+output=/dev/null
+url=${!#}
+while (($# > 0)); do
+	case "$1" in
+	--request) method=$2 ;;
+	--data-binary) body=${2#@} ;;
+	--output) output=$2 ;;
+	esac
+	shift
+done
+
+if [[ "$method" != PUT ]]; then
+	printf '%s\n' "$url" >>"$state/curl.log"
+	printf '%s' "${FAKE_SMOKE_STATUS:-200}"
+	exit 0
+fi
+
+if [[ "$url" == */jobs/* ]]; then
+	printf '%s\n' "$url" >"$state/job-put-url"
+	cp "$body" "$state/job-put-body.json"
+	generation=$(cat "$state/job-generation")
+	if [[ $(jq -r '.metadata.resourceVersion' "$body") != "job-$generation" ]]; then
+		echo '{"error": {"code": 409, "message": "PRIVATE-DETAIL"}}' >"$output"
+		printf '409'
+		exit 0
+	fi
+	if [[ "${FAKE_JOB_PUT_STATUS:-200}" =~ ^[0-9]+$ && "${FAKE_JOB_PUT_STATUS:-200}" != 200 ]]; then
+		echo '{"error": {"message": "PRIVATE-DETAIL"}}' >"$output"
+		printf '%s' "$FAKE_JOB_PUT_STATUS"
+		exit 0
+	fi
+	image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$body")
+	printf '%s\n' "$image" >"$state/job-image"
+	echo $((generation + 1)) >"$state/job-generation"
+	jq --argjson generation "$((generation + 1))" '.metadata.generation = $generation' "$body" >"$output"
+
+	# Something else changes the service while the migration runs.
+	if [[ "${FAKE_CHANGE_AFTER_GUARD:-}" == 1 ]]; then
+		jq '.metadata.resourceVersion = "changed-elsewhere" | .metadata.generation += 1
+			| .status.observedGeneration += 1' "$state/service.json" >"$state/service.tmp"
+		mv "$state/service.tmp" "$state/service.json"
+	fi
+
+	# A new runExecutionToken starts an execution of the job as just written.
+	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
+	if [[ -n "$token" && "${FAKE_MIGRATE_RESULT:-True}" != missing ]]; then
+		jq -n --arg image "${FAKE_EXECUTED_IMAGE:-$image}" --arg result "${FAKE_MIGRATE_RESULT:-True}" '{
+			spec: {template: {spec: {containers: [{image: $image}]}}},
+			status: (if $result == "running" then {runningCount: 1}
+				else {completionTime: "2026-01-01T00:00:00Z", conditions: [{type: "Completed", status: $result, message: "PRIVATE-DETAIL"}]} end)
+		}' >"$state/executions/keycast-migrate-$token"
+	fi
+	# The write was applied and the execution started, but the answer is lost.
+	if [[ "${FAKE_JOB_PUT_STATUS:-200}" == lost ]]; then
+		: >"$output"
+		printf '000'
+		exit 28
+	fi
+	printf '200'
+	exit 0
+fi
+
+printf '%s\n' "$url" >"$state/put-url"
+cp "$body" "$state/put-body.json"
+
+if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/service.json") ]]; then
+	echo '{"error": {"code": 409, "message": "Conflict"}}' >"$output"
+	printf '409'
+	exit 0
+fi
+
+image=$(jq -r '.spec.template.spec.containers[0].image' "$body")
+digest=${FAKE_DEPLOYED_DIGEST:-${image##*@}}
+jq --arg digest "repo@$digest" \
+	'{metadata: {annotations: (.spec.template.metadata.annotations // {})}, spec: .spec.template.spec, status: {imageDigest: $digest}}' \
+	"$body" >"$state/revisions/keycast-new"
+service_url=$(jq -r '.status.url' "$state/service.json")
+jq --arg ready "${FAKE_ROLLOUT_READY:-True}" --arg url "$service_url" '
+	.metadata.generation += 1
+	| .metadata.resourceVersion = "after-replace"
+	| .status = {
+		observedGeneration: .metadata.generation,
+		url: $url,
+		conditions: [{type: "Ready", status: $ready, reason: "FakeReason", message: "PRIVATE-DETAIL"}],
+		latestCreatedRevisionName: "keycast-new",
+		latestReadyRevisionName: "keycast-new",
+		traffic: [.spec.traffic[] | if .latestRevision then . + {revisionName: "keycast-new"} else . end]
+	}' "$body" >"$state/service.json"
+cp "$state/service.json" "$output"
+if [[ "${FAKE_SUPERSEDE_AFTER_REPLACE:-}" == 1 ]]; then
+	jq '.metadata.generation += 1 | .status.observedGeneration += 1' "$output" >"$state/service.json"
+fi
+if [[ "${FAKE_REPLACE_STATUS:-200}" == lost ]]; then
+	printf '000'
+	exit 28
+fi
+# The write was applied, but the answer is cut short.
+if [[ "${FAKE_REPLACE_STATUS:-200}" == truncated ]]; then
+	echo '{"metadata": {"gener' >"$output"
+	printf '200'
+	exit 0
+fi
+printf '%s' "${FAKE_REPLACE_STATUS:-200}"
