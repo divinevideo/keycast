@@ -1049,12 +1049,9 @@ async fn test_expected_status_mismatch_conflicts_and_changes_nothing() {
     .await;
 
     assert_eq!(code, StatusCode::CONFLICT);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("status_mismatch"),
-        "unexpected body: {body}"
+    assert_eq!(
+        body["error"],
+        "status_mismatch: account status is not the expected_status"
     );
     let (status, reason, suspended_at): (String, Option<String>, Option<chrono::DateTime<Utc>>) =
         sqlx::query_as(
@@ -1514,4 +1511,383 @@ async fn test_set_user_status_response_carries_email_unconfirmed() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["status"], "suspended");
     assert_eq!(json["email_unconfirmed"], serde_json::json!(true));
+}
+
+// --- expected_status_version: compare-and-set on the status-write counter ---
+
+/// The account's status, counter and updated_at, straight from the row.
+async fn read_version_row(pool: &PgPool, pubkey: &str) -> (String, i64, chrono::DateTime<Utc>) {
+    sqlx::query_as(
+        "SELECT status, status_version, updated_at FROM users WHERE pubkey = $1 AND tenant_id = $2",
+    )
+    .bind(pubkey)
+    .bind(TENANT_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// GET reports the counter, and a status write moves it.
+#[tokio::test]
+async fn test_get_status_reports_status_version() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+
+    let body = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    assert_eq!(body["status_version"], serde_json::json!(0));
+
+    suspend_directly(&pool, &pubkey).await;
+    let body = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    assert_eq!(body["status_version"], serde_json::json!(1));
+}
+
+/// The race this field exists for. An automatic reactivation read the account
+/// as suspended at version v; a moderator then re-suspended it (same status,
+/// so `expected_status` alone still matches). The reactivation must lose:
+/// 409, nothing written, no audit row.
+#[tokio::test]
+async fn test_expected_version_resuspend_race_conflicts() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    let actor = Keys::generate().public_key().to_hex();
+    suspend_directly(&pool, &pubkey).await;
+    let read = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    let stale = read["status_version"].as_i64().unwrap();
+
+    suspend_directly(&pool, &pubkey).await;
+    let before = read_version_row(&pool, &pubkey).await;
+    assert_eq!(before.0, "suspended");
+    assert_eq!(before.1, stale + 1);
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "suspended",
+            "expected_status_version": stale,
+            "actor": actor
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("status_mismatch:"),
+        "unexpected body: {body}"
+    );
+    assert!(
+        error.contains("expected_status_version"),
+        "unexpected body: {body}"
+    );
+    assert_eq!(read_version_row(&pool, &pubkey).await, before);
+    assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
+}
+
+/// The same race during a rolling deploy: the migration has run, but the
+/// re-suspend is served by an instance from before `status_version`, whose
+/// statement does not bump the counter. It must still move, so the reactivation
+/// holding the earlier version loses.
+#[tokio::test]
+async fn test_expected_version_resuspend_by_old_instance_conflicts() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let read = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    let stale = read["status_version"].as_i64().unwrap();
+
+    // The statement set_user_status_if ran before the column existed.
+    let resuspended = sqlx::query(
+        "WITH old AS (SELECT status, suspended_at FROM users WHERE pubkey = $5 AND tenant_id = $6) \
+         UPDATE users SET status = $1, suspended_reason = $2, \
+           suspended_at = CASE WHEN $1 = 'active' THEN NULL \
+                               WHEN users.suspended_at IS NOT NULL THEN users.suspended_at \
+                               ELSE $3 END, \
+           updated_at = $4 \
+         WHERE pubkey = $5 AND tenant_id = $6 AND ($7::text IS NULL OR status = $7) \
+         RETURNING (SELECT status FROM old), users.status, users.suspended_reason, users.suspended_at",
+    )
+    .bind("suspended")
+    .bind("moderation")
+    .bind(Utc::now())
+    .bind(Utc::now())
+    .bind(&pubkey)
+    .bind(TENANT_ID)
+    .bind(None::<&str>)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resuspended.len(), 1);
+    let before = read_version_row(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "suspended",
+            "expected_status_version": stale
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    let after = read_version_row(&pool, &pubkey).await;
+    assert_eq!(after, before);
+    assert_eq!(after.0, "suspended");
+    assert_eq!(after.1, stale + 1);
+}
+
+/// A current version does not excuse a wrong expected_status: 409, nothing
+/// written. The message must not claim the status changed, because it did not.
+#[tokio::test]
+async fn test_expected_version_current_with_wrong_expected_status_conflicts() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let before = read_version_row(&pool, &pubkey).await;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "banned",
+            "expected_status_version": before.1
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    assert_eq!(
+        body["error"],
+        "status_mismatch: expected_status or expected_status_version does not match the account"
+    );
+    assert_eq!(read_version_row(&pool, &pubkey).await, before);
+    assert_eq!(before.0, "suspended");
+}
+
+/// A 409 on a stale version wrote nothing, so a warm cache entry survives it.
+#[tokio::test]
+async fn test_expected_version_mismatch_keeps_cache_entry() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let stale = read_version_row(&pool, &pubkey).await.1;
+    suspend_directly(&pool, &pubkey).await;
+    let auth_state = create_test_auth_state(pool.clone());
+    warm_cache_entry(&auth_state, &pubkey, "suspended").await;
+
+    let (code, body) = put_status_with(
+        auth_state.clone(),
+        &pubkey,
+        serde_json::json!({"status": "active", "expected_status_version": stale}),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    assert!(
+        auth_state
+            .state
+            .account_status_cache
+            .get(&(TENANT_ID, pubkey.clone()))
+            .await
+            .is_some(),
+        "a 409 must not invalidate the cached account status"
+    );
+}
+
+/// A current version applies; the response carries the write's own new counter.
+#[tokio::test]
+async fn test_expected_version_match_applies_and_returns_next() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    let actor = Keys::generate().public_key().to_hex();
+    suspend_directly(&pool, &pubkey).await;
+    let current = read_version_row(&pool, &pubkey).await.1;
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "suspended",
+            "expected_status_version": current,
+            "actor": actor
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::OK, "unexpected body: {body}");
+    assert_eq!(body["status"], "active");
+    assert_eq!(body["status_version"], serde_json::json!(current + 1));
+    let audit = read_status_audit_rows(&pool, &pubkey).await;
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0].actor_pubkey, actor);
+}
+
+/// Absent or null expected_status_version keeps the write unconditional.
+#[tokio::test]
+async fn test_expected_version_absent_is_unconditional() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+
+    for body in [
+        serde_json::json!({"status": "active"}),
+        serde_json::json!({"status": "active", "expected_status_version": null}),
+    ] {
+        let pubkey = create_test_user(&pool).await;
+        suspend_directly(&pool, &pubkey).await;
+        suspend_directly(&pool, &pubkey).await;
+
+        let (code, response) = put_status(&pool, &pubkey, body.clone()).await;
+
+        assert_eq!(code, StatusCode::OK, "body {body} answered {response}");
+        assert_eq!(response["status"], "active");
+    }
+}
+
+/// A non-integer expected_status_version is a 400 naming the field, before any
+/// database access: the pubkey is not an account, so a lookup would say 404.
+#[tokio::test]
+async fn test_expected_version_bad_type_rejected_before_lookup() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let missing_pubkey = Keys::generate().public_key().to_hex();
+
+    for bad in [
+        serde_json::json!("5"),
+        serde_json::json!(1.5),
+        serde_json::json!(true),
+        serde_json::json!({}),
+    ] {
+        let (code, body) = put_status(
+            &pool,
+            &missing_pubkey,
+            serde_json::json!({"status": "active", "expected_status_version": bad}),
+        )
+        .await;
+
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{bad} answered {body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("expected_status_version"),
+            "{bad} answered {body}"
+        );
+    }
+}
+
+/// A write that is not a status write (here the verified-minor flag) must not
+/// move the counter, or a correct reactivation would be refused.
+#[tokio::test]
+async fn test_unrelated_write_does_not_refuse_reactivation() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user_with_email_state(&pool, Some(true)).await;
+    suspend_directly(&pool, &pubkey).await;
+    let version = read_version_row(&pool, &pubkey).await.1;
+    UserRepository::new(pool.clone())
+        .set_verified_minor(&pubkey, TENANT_ID)
+        .await
+        .unwrap();
+
+    let (code, body) = put_status(
+        &pool,
+        &pubkey,
+        serde_json::json!({
+            "status": "active",
+            "expected_status": "suspended",
+            "expected_status_version": version
+        }),
+    )
+    .await;
+
+    assert_eq!(code, StatusCode::OK, "unexpected body: {body}");
+    assert_eq!(body["status_version"], serde_json::json!(version + 1));
+}
+
+/// The re-suspend race forced deterministically: a moderator's re-suspend
+/// holds the row lock (status stays "suspended", counter moves) while the
+/// reactivation `{active, expected suspended, expected_status_version v}`
+/// waits on it. When the re-suspend commits, the reactivation re-checks the
+/// committed row, sees the counter moved, and answers 409; the re-suspend
+/// stands. A read-then-write implementation would read v before the lock and
+/// overwrite the re-suspend once it is released.
+#[tokio::test]
+async fn test_expected_version_lift_waiting_on_a_resuspend_loses_to_it() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+    let pubkey = create_test_user(&pool).await;
+    suspend_directly(&pool, &pubkey).await;
+    let read = get_status_json(build_app(create_test_auth_state(pool.clone())), &pubkey).await;
+    let version = read["status_version"].as_i64().unwrap();
+
+    let mut resuspend = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *resuspend)
+        .await
+        .unwrap();
+    // The explicit bump, as the repository writes it.
+    sqlx::query(
+        "UPDATE users SET status = 'suspended', suspended_reason = 'moderation', \
+         status_version = status_version + 1 \
+         WHERE pubkey = $1 AND tenant_id = $2",
+    )
+    .bind(&pubkey)
+    .bind(TENANT_ID)
+    .execute(&mut *resuspend)
+    .await
+    .unwrap();
+
+    let lift = tokio::spawn({
+        let pool = pool.clone();
+        let pubkey = pubkey.clone();
+        async move {
+            put_status(
+                &pool,
+                &pubkey,
+                serde_json::json!({
+                    "status": "active",
+                    "expected_status": "suspended",
+                    "expected_status_version": version
+                }),
+            )
+            .await
+        }
+    });
+    wait_until_blocked_by(&pool, blocker_pid, &lift).await;
+    resuspend.commit().await.unwrap();
+
+    let (code, body) = lift.await.unwrap();
+    assert_eq!(code, StatusCode::CONFLICT, "unexpected body: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("status_mismatch:"),
+        "unexpected body: {body}"
+    );
+    let (status, status_version, _) = read_version_row(&pool, &pubkey).await;
+    assert_eq!(status, "suspended");
+    assert_eq!(status_version, version + 1);
+    assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
 }
