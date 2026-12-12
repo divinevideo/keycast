@@ -19,11 +19,6 @@ steps:
       - 'push'
       - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}'
 
-  - name: 'gcr.io/cloud-builders/docker'
-    args:
-      - 'push'
-      - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
-
   # The release runs in three steps of scripts/cloudrun-release.py, all bound
   # to this build's image by digest and to the service's
   # metadata.resourceVersion that `bun run deploy` captured before submitting
@@ -81,9 +76,13 @@ steps:
   # run-migrations: rechecks that the service is still at the captured
   # resource version, then pins keycast-migrate to this build's tag@digest
   # with a PUT conditional on the job's own resource version that also starts
-  # one execution (keycast-migrate-<build id>). Waits for that execution and
-  # fails unless it succeeded on exactly that digest. The job stays pinned to
-  # it. sqlx tracks applied versions and takes an advisory lock, as before.
+  # one execution (keycast-migrate-<build id>). The same write sets the job's
+  # command to a fixed /bin/sh guard that runs `/app/keycast --migrate` only
+  # when CLOUD_RUN_EXECUTION is that execution's name; env, secrets, identity
+  # and network stay as they are. Waits for that execution and fails unless it
+  # ran the guard on exactly that digest and succeeded. The job stays pinned
+  # and guarded, so any other execution of it fails without migrating. sqlx
+  # tracks applied versions and takes an advisory lock, as before.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'run-migrations'
     entrypoint: python3
@@ -94,6 +93,15 @@ steps:
       - '--commit=${COMMIT_SHA}'
       - '--build-id=${BUILD_ID}'
       - '--expected-resource-version=${_SERVICE_RESOURCE_VERSION}'
+
+  # The convenience :latest pointer moves only once this build's guarded
+  # migration has succeeded, so a build from an older checkout cannot pick
+  # up this image through :latest before the guard is in place. The images
+  # list below pushes both tags again when the build succeeds.
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
 
   # deploy: checks the migration execution again, then writes the planned
   # service with a PUT that carries the captured resource version. Cloud Run

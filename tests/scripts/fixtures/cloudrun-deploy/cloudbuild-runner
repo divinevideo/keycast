@@ -3,8 +3,8 @@
 # cloudbuild.yaml with Bun.YAML, applies the substitutions as Cloud Build
 # would, and runs the steps in order from the submitted directory. Docker steps
 # are simulated (a push records the tag in registry.json with this build's
-# digest). Steps with entrypoint python3 really run, against the fake gcloud
-# and curl. The bash smoke-test step is not run. Each step's output goes to
+# digest). Steps with entrypoint python3 or gcloud really run, against the
+# fake gcloud and curl. The bash smoke-test step is not run. Each step's output goes to
 # builds/ID-step-N.log, like Cloud Build's own logs.
 #
 # Fake knobs (environment):
@@ -87,6 +87,11 @@ for ((i = 0; i < count; i++)); do
 		if [[ $(jq -r .id <<<"$step") == deploy && "${FAKE_BUILD_DEPLOYS:-1}" == 0 ]]; then
 			:
 		elif ! python3 "${args[@]}" >"$log" 2>&1; then
+			step_status=FAILURE
+		fi
+	elif [[ $(jq -r .entrypoint <<<"$step") == gcloud ]]; then
+		# Older pipelines call gcloud directly; it is the fake gcloud here.
+		if ! gcloud "${args[@]}" >"$log" 2>&1; then
 			step_status=FAILURE
 		fi
 	elif [[ $(jq -r .entrypoint <<<"$step") != bash ]]; then

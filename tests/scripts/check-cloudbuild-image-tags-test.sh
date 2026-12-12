@@ -5,7 +5,9 @@ repo_root=$(git rev-parse --show-toplevel)
 cloudbuild="$repo_root/cloudbuild.yaml"
 package_json="$repo_root/package.json"
 helper="$repo_root/scripts/cloudrun-release.py"
+# shellcheck disable=SC2016 # Cloud Build substitutions, matched literally in cloudbuild.yaml.
 build_image='us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}'
+# shellcheck disable=SC2016 # Cloud Build substitution, matched literally in cloudbuild.yaml.
 latest_image='us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
 
 require_text() {

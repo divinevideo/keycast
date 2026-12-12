@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stands in for /app/keycast in the fake job runs: records which execution
+# ran it with which arguments, and exits as told (FAKE_MIGRATE_EXIT).
+printf '%s %s\n' "${CLOUD_RUN_EXECUTION:-unset}" "$*" >>"${FAKE_STATE:?}/migrations.log"
+exit "${FAKE_MIGRATE_EXIT:-0}"

@@ -5,7 +5,8 @@
 # A PUT replaces the keycast service or the keycast-migrate job. Like the real
 # API it answers 409 unless the body carries the resource's current
 # metadata.resourceVersion. A job PUT with spec.runExecutionToken starts the
-# execution keycast-migrate-<token>, which finishes at once unless told.
+# execution keycast-migrate-<token>, which runs the job's container at once
+# (run-job-container) unless told otherwise.
 # Arguments are logged so the test can check that no token reaches them; the
 # token must arrive in a --config file or on standard input.
 #
@@ -18,11 +19,14 @@
 #   FAKE_JOB_PUT_STATUS   lost: the job write applies but no answer comes back;
 #                         a status code: the write is refused with it
 #   FAKE_MOVE_JOB_BEFORE_PUT  1: the job changes just before the write
-#   FAKE_EXECUTION        succeeded (default) | failed | pending
+#   FAKE_EXECUTION        run (default: the container runs) | failed | pending
 #   FAKE_EXECUTION_IMAGE  image the started execution reports it ran
+#   FAKE_EXECUTION_TAMPER 1: the execution runs and reports a no-op command
+#   FAKE_MIGRATE_EXIT     exit status of the stand-in for /app/keycast
 set -euo pipefail
 
 state=${FAKE_STATE:?}
+fixtures=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 printf '%s\n' "$*" >>"$state/curl-args.log"
 
 method=GET
@@ -62,8 +66,34 @@ reject() {
 	exit 0
 }
 
+# start_execution NAME: the execution of the job as just written. Its
+# container really runs (see run-job-container) unless it is told to stay
+# pending or fail; FAKE_EXECUTION_TAMPER makes it run, and report, a no-op
+# command instead of the job's.
+start_execution() {
+	local name=$1 job="$state/job.json" done_at="2026-12-12T00:00:00Z" completed=True
+
+	if [[ "${FAKE_EXECUTION_TAMPER:-}" == 1 ]]; then
+		jq '.spec.template.spec.template.spec.containers[0] |= (.command = ["/bin/sh"] | .args = ["-c", "exit 0"])' \
+			"$state/job.json" >"$state/tampered-job.json"
+		job="$state/tampered-job.json"
+	fi
+	case "${FAKE_EXECUTION:-run}" in
+	failed) completed=False ;;
+	pending) done_at="" completed=Unknown ;;
+	*) "$fixtures/run-job-container" "$job" "$name" || completed=False ;;
+	esac
+	jq --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-}" --arg finished "$done_at" --arg completed "$completed" '{
+		metadata: {name: $name},
+		spec: {template: {spec: {containers: [.spec.template.spec.template.spec.containers[0]
+			| if $image == "" then . else .image = $image end]}}},
+		status: ({conditions: [{type: "Completed", status: $completed}]}
+			+ (if $finished == "" then {} else {completionTime: $finished} end))
+	}' "$job" >"$state/executions/$name.json"
+}
+
 put_job() {
-	local token image name done_at completed
+	local token
 
 	if [[ "${FAKE_MOVE_JOB_BEFORE_PUT:-}" == 1 ]]; then
 		jq '.metadata.resourceVersion = "job-rv-moved"' "$state/job.json" >"$state/job.tmp"
@@ -78,24 +108,12 @@ put_job() {
 	fi
 
 	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
-	image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$body")
-	if [[ -n "$token" ]]; then
-		name="keycast-migrate-$token"
-		done_at="2026-12-12T00:00:00Z" completed=True
-		case "${FAKE_EXECUTION:-succeeded}" in
-		failed) completed=False ;;
-		pending) done_at="" completed=Unknown ;;
-		esac
-		jq -n --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-$image}" --arg finished "$done_at" --arg completed "$completed" '{
-			metadata: {name: $name},
-			spec: {template: {spec: {containers: [{image: $image}]}}},
-			status: ({conditions: [{type: "Completed", status: $completed}]}
-				+ (if $finished == "" then {} else {completionTime: $finished} end))
-		}' >"$state/executions/$name.json"
-	fi
 	jq --slurpfile body "$body" '.spec = $body[0].spec | .metadata.generation += 1 | .metadata.resourceVersion = "job-rv-after"' \
 		"$state/job.json" >"$state/job.tmp"
 	mv "$state/job.tmp" "$state/job.json"
+	if [[ -n "$token" ]]; then
+		start_execution "keycast-migrate-$token"
+	fi
 	cp "$state/job.json" "$output"
 	if [[ "${FAKE_JOB_PUT_STATUS:-}" == lost ]]; then
 		printf '000'

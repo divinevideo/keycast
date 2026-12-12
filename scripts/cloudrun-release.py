@@ -84,6 +84,26 @@ OWNED_FLAGS = (
 )
 SUBMIT_PASSTHROUGH = ("--async", "--format=value(id)")
 
+# The command keycast-migrate runs once a release has pinned it. Cloud Run sets
+# CLOUD_RUN_EXECUTION to the name of the running execution; the guard only
+# migrates in the one execution the release started and named, given as $1.
+# Any other execution of the job, such as `gcloud run jobs execute` from an
+# older pipeline, fails without migrating. The script is fixed text: the
+# expected name is passed as an argument, never interpolated into it.
+GUARD = (
+    'if [ -z "${CLOUD_RUN_EXECUTION:-}" ] || [ "$CLOUD_RUN_EXECUTION" != "$1" ]; then '
+    'echo "keycast-migrate: this execution was not started by the release that pinned the job;'
+    ' refusing to migrate. Release with bun run deploy from a current checkout." >&2; exit 1; fi; '
+    "exec /app/keycast --migrate"
+)
+GUARD_ARGV0 = "keycast-migrate-guard"
+EXECUTION_RE = re.compile(r"keycast-migrate-" + BUILD_ID_PATTERN)
+PINNED_TRAFFIC_MESSAGE = (
+    "Traffic is pinned to a named revision or split, as after a manual rollback. A release would create a"
+    " revision that gets no traffic. Follow \"Recovering from a pinned rollback\" in docs/DEPLOYMENT.md."
+    " Nothing was changed."
+)
+
 
 class Stop(Exception):
     """A failure whose message is safe to print in a public log."""
@@ -204,6 +224,25 @@ def read_job():
     )
 
 
+def guard_command(name):
+    return ["/bin/sh"], ["-c", GUARD, GUARD_ARGV0, name]
+
+
+def runs_guard(container, name_re=None, name=None):
+    """True when the container runs the guard for name (or any release
+    execution name) and does not set CLOUD_RUN_EXECUTION itself."""
+    args = container.get("args")
+    if container.get("command") != ["/bin/sh"] or not isinstance(args, list) or len(args) != 4:
+        return False
+    if args[:3] != ["-c", GUARD, GUARD_ARGV0] or sets_execution_name(container):
+        return False
+    return args[3] == name if name else bool(isinstance(args[3], str) and name_re.fullmatch(args[3]))
+
+
+def sets_execution_name(container):
+    return any(isinstance(e, dict) and e.get("name") == "CLOUD_RUN_EXECUTION" for e in container.get("env") or [])
+
+
 def check_service(service, expected):
     """Fails unless the service is settled and still at the captured version."""
     current = check_resource_version(dig(service, "metadata", "resourceVersion"), "The service")
@@ -216,6 +255,11 @@ def check_service(service, expected):
         raise Stop("A rollout is in progress on the service. Nothing was changed by this step.")
     if BREAKGLASS in annotation_keys({"m": service.get("metadata"), "s": service.get("spec")}):
         raise Stop("The service carries a Binary Authorization breakglass annotation. Remove it by hand.")
+    traffic = dig(service, "spec", "traffic")
+    if not isinstance(traffic, list) or len(traffic) != 1 or not (
+        traffic[0].get("latestRevision") is True and traffic[0].get("percent") == 100 and not traffic[0].get("tag")
+    ):
+        raise Stop(PINNED_TRAFFIC_MESSAGE)
 
 
 def check_job(job):
@@ -233,6 +277,13 @@ def check_job(job):
         raise Stop(
             f"The migration job does not run {REPOSITORY}:latest or an earlier release's pinned image."
         )
+    if sets_execution_name(containers[0]):
+        raise Stop("The migration job sets CLOUD_RUN_EXECUTION itself. Remove it by hand.")
+    # Before the first release the job runs :latest with whatever command it
+    # had; the release replaces that command. After it, the job must still be
+    # as a release left it.
+    if not image.endswith(":latest") and not runs_guard(containers[0], name_re=EXECUTION_RE):
+        raise Stop("The migration job is pinned but does not run the migration guard. Reconcile it by hand.")
 
 
 def require_no_unfinished_execution():
@@ -279,14 +330,17 @@ def read_execution(name):
 
 
 def check_execution(execution, name, image):
-    """Fails unless the execution finished successfully on exactly image."""
-    if condition(execution, "Completed") != "True":
-        raise Stop(f"Migration execution {name} failed. Some migrations may have been applied.")
+    """Fails unless the execution ran the guard for itself on exactly image,
+    and finished successfully."""
     containers = dig(execution, "spec", "template", "spec", "containers")
     if not isinstance(containers, list) or len(containers) != 1 or dig(containers, 0, "image") != image:
         raise Stop(
             f"Migration execution {name} did not run this build's image digest. The schema may have changed."
         )
+    if not runs_guard(containers[0], name=name):
+        raise Stop(f"Migration execution {name} did not run the migration guard. The schema may not be migrated.")
+    if condition(execution, "Completed") != "True":
+        raise Stop(f"Migration execution {name} failed. Some migrations may have been applied.")
 
 
 # ------------------------------------------------------------------ writes
@@ -489,7 +543,11 @@ def migrate(argv):
     spec.pop("startExecutionToken", None)
     # Starts exactly one execution of the job as written here.
     spec["runExecutionToken"] = build_id
-    body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]["image"] = image
+    container = body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
+    container["image"] = image
+    # Replaces whatever the job ran, so this execution migrates, and only it.
+    # Env, secrets, service account, Cloud SQL and network stay as read.
+    container["command"], container["args"] = guard_command(name)
     code, _ = conditional_put(f"run.googleapis.com/v1/namespaces/{PROJECT}/jobs/{JOB}", body)
     if code == "409":
         raise Stop("The migration job changed after it was read. No migrations ran.")

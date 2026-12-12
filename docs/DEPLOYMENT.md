@@ -46,20 +46,29 @@ That script runs the clean-source preflight, then `scripts/cloudrun-release.py s
 
 Current `cloudbuild.yaml` does the following:
 
-1. Before submitting, `bun run deploy` checks that the uploaded source matches the current Git commit. `scripts/cloudrun-release.py submit` then takes the service's resource version: `KEYCAST_SERVICE_RESOURCE_VERSION` when set (the GitHub workflow passes the one it checked), otherwise the live one. It refuses to submit if the service has moved past that version, a rollout is in progress, the service or `keycast-migrate` carries a Binary Authorization breakglass annotation, `keycast-migrate` is not a single-container job running `keycast:latest` or an earlier release's `keycast:<sha>-<build-id>@sha256:…`, or an execution of `keycast-migrate` is unfinished. It passes the full commit SHA as `COMMIT_SHA` and the resource version as `_SERVICE_RESOURCE_VERSION`. Only `--async` and `--format=value(id)` may be added after `bun run deploy --`.
+1. Before submitting, `bun run deploy` checks that the uploaded source matches the current Git commit. `scripts/cloudrun-release.py submit` then takes the service's resource version: `KEYCAST_SERVICE_RESOURCE_VERSION` when set (the GitHub workflow passes the one it checked), otherwise the live one. It refuses to submit if the service has moved past that version, a rollout is in progress, traffic is pinned to a named revision or split (see [Recovering from a pinned rollback](#recovering-from-a-pinned-rollback)), the service or `keycast-migrate` carries a Binary Authorization breakglass annotation, `keycast-migrate` is not a single-container job running either `keycast:latest` (before the first release) or an earlier release's `keycast:<sha>-<build-id>@sha256:…` with the migration guard (after it), the job sets `CLOUD_RUN_EXECUTION` itself, or an execution of `keycast-migrate` is unfinished. It passes the full commit SHA as `COMMIT_SHA` and the resource version as `_SERVICE_RESOURCE_VERSION`. Only `--async` and `--format=value(id)` may be added after `bun run deploy --`.
 2. Builds the Docker image and tags it as both `us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}` and `:latest`.
-3. Pushes both tags. Each build has its own commit-and-build tag; `:latest` remains a convenience pointer. Rebuilding the same commit gets a new Cloud Build ID, preserving earlier build tags for rollback.
-4. `plan`: resolves the digest the unique tag was pushed as, and renders the service with `gcloud beta run deploy --dry-run --format=json`, the production flags in `cloudbuild.yaml`, and `--image=<tag>@<digest>`. The dry run is validated by Cloud Run and changes nothing. The step checks the result (the `keycast` service in `us-central1`, one container running exactly that `tag@digest`, all traffic on the latest revision, no breakglass annotation, and the captured resource version), repeats the job checks from step 1, strips output-only fields, and keeps it in the build workspace.
-5. `run-migrations`: fails unless the service is still at the captured resource version. Then updates `keycast-migrate` with a `PUT` to the Cloud Run v1 API that carries the job's resource version as read, sets its image to the same `tag@digest`, and sets `spec.runExecutionToken` to the build ID, so the same write starts one execution, `keycast-migrate-<build-id>`. Cloud Run refuses the write with 409 if the job changed after it was read. The step waits for that execution and fails unless it completed successfully on exactly that `tag@digest`. The job stays pinned to it. `./keycast --migrate` (`sqlx::migrate!`) tracks applied versions and takes an advisory lock, as before.
-6. `deploy`: checks that execution again, then writes the planned service with a `PUT` that carries the captured resource version. Cloud Run refuses it with 409, and writes nothing, if anything changed the service since the capture, including while the build or the migrations ran. It waits for the rollout and fails unless the revision serving all traffic is the new one and runs this build's digest.
-7. Runs smoke checks:
+3. Pushes the commit-and-build tag only. Each build has its own; rebuilding the same commit gets a new Cloud Build ID, preserving earlier build tags for rollback.
+4. `plan`: resolves the digest the unique tag was pushed as, and renders the service with `gcloud beta run deploy --dry-run --format=json`, the production flags in `cloudbuild.yaml`, and `--image=<tag>@<digest>`. The dry run is validated by Cloud Run and changes nothing. The step checks the result (the `keycast` service in `us-central1`, one container running exactly that `tag@digest`, all traffic on the latest revision, no breakglass annotation, and the captured resource version), repeats the checks from step 1, strips output-only fields, and keeps it in the build workspace.
+5. `run-migrations`: fails unless the service is still at the captured resource version. Then updates `keycast-migrate` with a `PUT` to the Cloud Run v1 API that carries the job's resource version as read. The write sets the job's image to the same `tag@digest`, sets `spec.runExecutionToken` to the build ID so that the same write starts one execution, `keycast-migrate-<build-id>`, and sets the container's command to the migration guard (below). Env vars, secrets, service account, Cloud SQL, and network settings stay as read. Cloud Run refuses the write with 409 if the job changed after it was read. The step waits for that execution and fails unless it ran the guard for its own name, on exactly that `tag@digest`, and completed successfully. `./keycast --migrate` (`sqlx::migrate!`) tracks applied versions and takes an advisory lock, as before.
+6. Pushes `:latest`, now that this build's guarded migration has succeeded. `:latest` remains a convenience pointer; nothing in this pipeline runs it.
+7. `deploy`: checks that execution again, then writes the planned service with a `PUT` that carries the captured resource version. Cloud Run refuses it with 409, and writes nothing, if anything changed the service since the capture, including while the build or the migrations ran. It waits for the rollout and fails unless the revision serving all traffic is the new one and runs this build's digest.
+8. Runs smoke checks:
    - `GET /healthz/ready`
    - CORS preflight for `/api/auth/register`
    - CORS preflight for `/api/headless/login`
 
 The deploy commands derive `COMMIT_SHA` from `git rev-parse HEAD`; Cloud Build supplies its unique `BUILD_ID`. The preflight rejects modified tracked content and untracked upload paths so the commit portion describes the submitted source. Build tags are never reused by this pipeline, including concurrent builds of one commit. This does not enable registry-wide tag immutability: `:latest` remains mutable, and registry writers must not manually reassign historical build tags. Migrations and the service both run the digest, with the unique tag kept beside it for reading and rollback; neither runs `:latest`.
 
-A build submitted without `_SERVICE_RESOURCE_VERSION`, such as a plain `gcloud builds submit`, stops in the `plan` step, before it touches `keycast-migrate` or the service. The `plan` step runs after both pushes, so such a build has already pushed its `<sha>-<build-id>` tag and moved `:latest` to its image by then. Nothing in this pipeline runs `:latest`, but other readers of `:latest` would see that image.
+A build submitted without `_SERVICE_RESOURCE_VERSION`, such as a plain `gcloud builds submit`, stops in the `plan` step, before it touches `keycast-migrate`, the service, or `:latest`. It has already pushed its own `<sha>-<build-id>` tag by then. When the build succeeds, Cloud Build pushes both tags again from the `images` list, which changes nothing.
+
+The migration guard is a fixed `/bin/sh` script; the expected execution name is passed to it as an argument, never written into it:
+
+```sh
+/bin/sh -c '<guard>' keycast-migrate-guard keycast-migrate-<build-id>
+```
+
+It runs `exec /app/keycast --migrate` only when the `CLOUD_RUN_EXECUTION` variable, which Cloud Run sets to the running execution's name, equals that argument. In any other execution of the job it prints a refusal and exits 1 without migrating. The guard stays on the job after the release. `keycast-migrate` is therefore only usable through the release that pinned it: `gcloud run jobs execute keycast-migrate` gets an execution with another name and fails. A job that sets `CLOUD_RUN_EXECUTION` in its own env is refused. The guard needs `/bin/sh` and `/app/keycast` in the image, which the `Dockerfile` provides (Debian slim, binary in `/app`).
 
 The deploy does not set IAM. The service keeps the invoker bindings it has, including public access (`allUsers` as `roles/run.invoker`). Earlier pipelines passed `--allow-unauthenticated` on every deploy, which re-added that binding if it had been removed; this one does not, so a removed binding stays removed and the smoke checks fail. Change public access by hand.
 
@@ -69,20 +78,15 @@ The helper prints only names, digests, and HTTP status codes. It never prints AP
 
 Check these before the first release through this pipeline. The pipeline does not check them.
 
-- `keycast-migrate` must run the keycast binary with `--migrate`. The image's entrypoint script (`scripts/docker-entrypoint.sh`) starts the server unless told otherwise, and `keycast/src/main.rs` only runs migrations and exits when `--migrate` is among its arguments. The pipeline pins the job's image and keeps its command and arguments as they are, so a job without `--migrate` would start a server instead of migrating, and the release would wait for it until its migration timeout. Inspect the container's command and arguments:
-
-  ```bash
-  gcloud run jobs describe keycast-migrate \
-    --region=us-central1 --project=openvine-co \
-    --format='yaml(spec.template.spec.template.spec.containers[0].command,spec.template.spec.template.spec.containers[0].args)'
-  ```
-
+- No build from an older pipeline is pending, queued, or working. Older pipelines push `:latest` and then execute `keycast-migrate` by name; until the first release has put the guard on the job, such a build still migrates with whatever `:latest` is and then deploys without a condition. Wait for them or cancel them, and stop starting them (see below).
 - The Cloud Build service account has the permissions listed under [Releasing from GitHub Actions](#releasing-from-github-actions). They apply to terminal releases too, because the build does the writes for both.
 - Every operator who releases from a terminal has the read access listed there.
 
 #### Old checkouts and other deploy paths
 
-Pipelines before this one executed `keycast-migrate` by name without setting its image, relying on it to run `:latest`. This pipeline leaves the job pinned to the last release's digest, so an older checkout's `bun run deploy` would run the previous release's migrations, and then deploy unconditionally. This is a one-time operational prerequisite: once this change is on `main`, stop releasing from checkouts older than it, and release hotfixes from a branch that contains it. The GitHub workflow already refuses to release a commit whose release pipeline differs from `main`.
+Pipelines before this one executed `keycast-migrate` by name without setting its image or command, relying on it to run `:latest` with `--migrate`, and then deployed without a condition. After the first release through this pipeline, the job is pinned to that release's digest and guarded. An older checkout's `bun run deploy` then builds and pushes its images (moving `:latest`), but its migration step fails, because its execution has a name the guard does not accept, so the build stops before its deploy step and changes neither the schema nor the service.
+
+The guard only acts on executions that start after the first guarded release. It cannot stop or undo an older build that already ran its migration before then, including one that is still between its migration and its deploy. Draining older builds before the first release is the prerequisite above. After the cutover, release hotfixes from a branch that contains this pipeline. The GitHub workflow already refuses to release a commit whose release pipeline differs from `main`.
 
 #### Schema and rollback
 
@@ -211,7 +215,7 @@ The service account needs Secret Manager access for runtime secrets, Cloud KMS e
 
 ### Production rollback
 
-Cloud Run keeps revision history. A rollback restores an image only; migrations are not reversed (see [Schema and rollback](#schema-and-rollback)), and the `keycast-migrate` job stays pinned to the newest release's digest, which the next release replaces.
+Cloud Run keeps revision history. A rollback restores an image only; migrations are not reversed (see [Schema and rollback](#schema-and-rollback)), and the `keycast-migrate` job stays pinned and guarded on the newest release's digest, which the next release replaces.
 
 ```bash
 gcloud run revisions list \
@@ -234,14 +238,46 @@ gcloud run services update keycast \
   --project=openvine-co
 ```
 
-A rollback with `update-traffic --to-revisions` pins traffic to that revision. Cloud Run keeps the pin across later deploys, so the next `bun run deploy` creates a revision that gets no traffic, and its smoke test passes against the pinned revision. The GitHub workflow below refuses to run while traffic is pinned. Once the wanted image is deployed as the latest revision, route traffic back to it:
+A rollback with `update-traffic --to-revisions` pins traffic to that revision, and Cloud Run keeps the pin across later deploys. Prefer the GitHub workflow's rollback, which keeps traffic on the latest revision. While traffic is pinned, `bun run deploy` and the workflow both refuse to start, and change nothing: a release would create a revision that gets no traffic while its smoke test passed against the pinned one.
 
-```bash
-gcloud run services update-traffic keycast \
-  --to-latest \
-  --region=us-central1 \
-  --project=openvine-co
-```
+#### Recovering from a pinned rollback
+
+The latest revision is usually the one that was rolled back from. `update-traffic --to-latest` on its own would send traffic straight back to it. Instead, make a known-good revision the latest while traffic stays pinned, check it, then move traffic:
+
+1. Make sure nothing else is releasing: no keycast build is pending, queued, or working, and no `keycast-migrate` execution is unfinished.
+
+   ```bash
+   gcloud builds list --project=openvine-co --filter='status:(PENDING QUEUED WORKING)' --limit=unlimited
+   gcloud run jobs executions list --job=keycast-migrate --region=us-central1 --project=openvine-co --limit=unlimited
+   ```
+
+2. Read the pinned revision and the image it runs. The image is `…/keycast:<sha>-<build-id>`; the digest is in `status.imageDigest`. Confirm this is the known-good build.
+
+   ```bash
+   gcloud run services describe keycast --region=us-central1 --project=openvine-co \
+     --format='yaml(spec.traffic,status.traffic,status.latestCreatedRevisionName,status.latestReadyRevisionName)'
+   gcloud run revisions describe <pinned-revision> --region=us-central1 --project=openvine-co \
+     --format='value(spec.containers[0].image,status.imageDigest)'
+   ```
+
+3. Create a new latest revision on that same image by digest, keeping traffic pinned. This builds nothing and runs no migrations. The rest of the service configuration stays as it is now, and the new revision gets no traffic:
+
+   ```bash
+   gcloud run services update keycast \
+     --image=us-central1-docker.pkg.dev/openvine-co/docker/keycast:<sha>-<build-id>@sha256:<digest> \
+     --region=us-central1 --project=openvine-co
+   ```
+
+4. Check that `status.latestCreatedRevisionName` and `status.latestReadyRevisionName` both name the revision step 3 created, that traffic is still pinned, and that the new revision's `status.imageDigest` is the digest from step 2. If any of that is not so, stop: do not move traffic.
+
+5. Only then send traffic to the latest revision, and confirm it serves 100% of traffic on that digest:
+
+   ```bash
+   gcloud run services update-traffic keycast --to-latest \
+     --region=us-central1 --project=openvine-co
+   ```
+
+Releases work again once traffic follows the latest revision.
 
 ### Releasing from GitHub Actions
 
@@ -300,7 +336,7 @@ Limits:
 
 - The workflow serialises its own runs. It does not lock out a `bun run deploy` from a terminal or a change made by hand, but it no longer overwrites one: every write in the build is conditional on the resource version read in step 1. A competing change landing during the build stops the release before migrations; one landing during migrations makes the service write fail with 409, after the migrations were applied.
 - The job write is conditional on the job's own resource version, and the build checks for unfinished executions before it. An execution started by hand in the short window between that check and the job write is not seen, and runs next to this one under the same sqlx advisory lock.
-- Cloud Run names an execution started through `runExecutionToken` `<job>-<token>`. The build waits for `keycast-migrate-<build-id>` by that name and fails closed if it never appears.
+- Cloud Run names an execution started through `runExecutionToken` `<job>-<token>` (the token is a unique suffix) and sets `CLOUD_RUN_EXECUTION` to the execution name. The build waits for `keycast-migrate-<build-id>` by that name and fails closed if it never appears; if the name the runtime reports differs, the guard refuses and the execution fails without migrating.
 - The dry run renders the service from the live service, then the write applies it only if the service is still at the captured resource version. A rendering that differs from the vetted state is therefore impossible, but a dry run that Cloud Run accepts can still produce a revision that does not start: the rollout check fails the build, and the previous revision keeps traffic.
 - A change that lands after step 6, during or after the health checks, is only caught if it moves traffic before the final read. Anything later is not this run's to see.
 - Cancelling a run, or a run that times out, does not cancel its build. The build carries on and may still migrate and deploy, conditionally. The next run refuses to start while that build is running. Check or cancel it in Cloud Build.

@@ -160,6 +160,21 @@ case "$1 $2" in
 			competing_rollout
 		fi
 		;;
+	"execute keycast-migrate")
+		# What older pipelines run: an execution of the job as it is, with a
+		# name Cloud Run picks.
+		[[ " $* " == *" --wait "* ]] || unexpected "$@"
+		name=keycast-migrate-legacy$RANDOM
+		code=0
+		"$fixtures/run-job-container" "$state/job.json" "$name" || code=$?
+		jq -n --arg name "$name" --arg ok "$([[ $code == 0 ]] && echo True || echo False)" \
+			'{metadata: {name: $name}, status: {completionTime: "2026-12-12T00:00:00Z",
+				conditions: [{type: "Completed", status: $ok}]}}' >"$state/executions/$name.json"
+		if ((code != 0)); then
+			echo "ERROR: (gcloud.run.jobs.execute) The execution failed." >&2
+			exit 1
+		fi
+		;;
 	"executions list")
 		[[ "$(flag --job "$@")" == keycast-migrate && "$(flag --limit "$@")" == unlimited ]] || unexpected "$@"
 		if [[ "${FAKE_EXECUTION_APPEARS:-}" == 1 && -e "$state/build-started" ]]; then
@@ -186,11 +201,10 @@ case "$1 $2" in
 	printf '%s\n' "${@:5}" >"$state/dry-run-args"
 	image=$(flag --image "$@")
 	# Like the server's dry run: the service as it would be, with the read
-	# resource version and its status.
+	# resource version, its traffic as requested now, and its status.
 	jq --arg image "$image" --arg mode "${FAKE_DRY_RUN:-}" '
 		.spec.template.spec.containers[0].image = $image
 		| .spec.template.metadata.annotations["client.knative.dev/user-image"] = $image
-		| .spec.traffic = [{percent: 100, latestRevision: true}]
 		| if $mode == "no-rv" then del(.metadata.resourceVersion)
 			elif $mode == "other-name" then .metadata.name = "other"
 			elif $mode == "other-image" then .spec.template.spec.containers[0].image = "elsewhere.example/keycast:x"
