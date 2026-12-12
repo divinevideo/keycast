@@ -112,7 +112,15 @@ case "$1 $2" in
 	cat "$state/builds/$3.json"
 	;;
 "builds list")
-	cat "$state/ongoing.json"
+	# Like gcloud: --ongoing keeps QUEUED and WORKING builds, and without
+	# --limit only the first 50 are printed.
+	[[ " $* " == *" --ongoing "* ]] || {
+		echo "fake gcloud: builds list without --ongoing" >&2
+		exit 64
+	}
+	limit=$(flag --limit "$@" || echo 50)
+	jq --arg limit "$limit" '[.[] | select(.status == "QUEUED" or .status == "WORKING")]
+		| if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/ongoing.json"
 	;;
 "run services")
 	[[ "$3" == describe ]] || {
@@ -133,7 +141,8 @@ case "$1 $2" in
 	;;
 "run jobs")
 	if [[ "$3 ${4:-}" == "executions list" ]]; then
-		cat "$state/executions.json"
+		limit=$(flag --limit "$@" || echo unlimited)
+		jq --arg limit "$limit" 'if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/executions.json"
 	else
 		echo "fake gcloud: unexpected command: $*" >&2
 		exit 64

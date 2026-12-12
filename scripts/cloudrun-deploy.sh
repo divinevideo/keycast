@@ -247,6 +247,11 @@ read_service() {
 	[[ "$observed" == "$service_generation" && "$service_ready" != Unknown ]] ||
 		die "A rollout is in progress on the service. Wait for it to finish, then run again."
 
+	# A rollback's write is conditional on this value, and a release compares
+	# it before and after, so it is required before anything is changed.
+	[[ -n $(jq -r '.metadata.resourceVersion // ""' <<<"$service_json") ]] ||
+		die "The service has no resource version, so a change to it cannot be made conditional. Nothing was changed."
+
 	serving=$(jq -c '[.status.traffic[]? | select((.percent // 0) > 0)]' <<<"$service_json")
 	if [[ $(jq 'length' <<<"$serving") != 1 || $(jq '.[0].percent' <<<"$serving") != 100 ]]; then
 		die "Traffic is split across revisions. Finish or undo the manual rollout, then run again."
@@ -338,7 +343,11 @@ check_expected_current_tag() {
 require_no_ongoing_build() {
 	local count
 
-	count=$(run_gcloud builds list --ongoing --format=json 2>/dev/null |
+	# gcloud lists 50 builds unless told otherwise. --limit=unlimited pages
+	# through every queued and working build in the global region, where
+	# `gcloud builds submit` without --region sends them. The keycast filter
+	# runs here, on the full list, so no server-side filter semantics matter.
+	count=$(run_gcloud builds list --ongoing --limit=unlimited --format=json 2>/dev/null |
 		jq --arg prefix "$IMAGE_REPOSITORY:" \
 			'[.[]? | select(any(.images[]?; startswith($prefix)))] | length') || count=""
 	[[ "$count" =~ ^[0-9]+$ ]] || die "Could not list running Cloud Build builds. Nothing was changed."
@@ -356,7 +365,7 @@ require_no_running_migration() {
 
 	# Errors from the job commands are not printed: these logs are public.
 	running=$(run_gcloud run jobs executions list --job="$MIGRATE_JOB" \
-		--region="$REGION" --limit=50 --format=json 2>/dev/null |
+		--region="$REGION" --limit=unlimited --format=json 2>/dev/null |
 		jq '[.[]? | select((.status.completionTime // "") == "")] | length') || running=""
 	[[ "$running" =~ ^[0-9]+$ ]] || die "Could not read the migration job's executions. Nothing was changed."
 	if ((running > 0)); then
@@ -471,6 +480,13 @@ wait_for_build() {
 			fi
 			migrations_status=$(jq -r '[.steps[]? | select(.id == "run-migrations")][0].status // ""' <<<"$build_json")
 			outcome=$(migration_outcome "$migrations_status")
+			# The deploy and smoke test steps follow run-migrations. A failure
+			# there can leave the new revision serving.
+			if [[ "$failed_index" =~ ^[0-9]+$ ]] && (($(jq '[.steps // [] | to_entries[] | select(.value.id == "run-migrations")][0].key // 1000000' <<<"$build_json") < failed_index)); then
+				outcome="$outcome The deploy step may have run, so the new revision may be serving. Check which revision is serving."
+			else
+				outcome="$outcome The previous revision keeps serving."
+			fi
 			stop "failed. Build \`$build_id\` ended with status $status. $outcome" \
 				"Build $build_id ended with status $status at step $failed_index$failed_label. $outcome The build logs have the detail."
 			;;

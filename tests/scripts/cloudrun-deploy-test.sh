@@ -407,6 +407,23 @@ run release "$(forward "$c2" "$c1")"
 expect_failure "Another keycast build is in progress"
 expect_untouched
 
+case_name="release sees a keycast build behind 50 other running builds"
+new_state "$c1" "$c2"
+jq -n --arg image "$repository:$c2-other" '
+	[range(0; 50) | {id: "other-\(.)", status: "WORKING", images: ["us-central1-docker.pkg.dev/openvine-co/docker/other:\(.)"]}]
+	+ [{id: "keycast", status: "QUEUED", images: [$image]}]' >"$state/ongoing.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "Another keycast build is in progress"
+expect_call "builds list --ongoing --limit=unlimited"
+expect_untouched
+
+case_name="release sees an unfinished migration behind 50 finished ones"
+new_state "$c1" "$c2"
+jq -n '[range(0; 50) | {status: {completionTime: "2026-01-01T00:00:00Z"}}] + [{status: {}}]' >"$state/executions.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "An earlier execution of the migration job has not finished"
+expect_untouched
+
 case_name="release ignores running builds of other images"
 new_state "$c1" "$c2"
 echo '[{"id": "x", "status": "WORKING", "images": ["us-central1-docker.pkg.dev/openvine-co/docker/other:1"]}]' >"$state/ongoing.json"
@@ -483,6 +500,7 @@ new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE FAKE_BUILD_FAILED_STEP=0
 expect_failure "Build $build_id ended with status FAILURE at step 0"
 grep -Fq "Migrations did not run" "$output" || fail "did not say migrations did not run"
+grep -Fq "The previous revision keeps serving" "$output" || fail "did not say the previous revision serves"
 [[ ! -s "$state/curl.log" ]] || fail "health checks ran"
 
 case_name="release reports a build that fails in migrations"
@@ -496,6 +514,10 @@ new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE FAKE_BUILD_FAILED_STEP=5
 expect_failure "at step 5"
 grep -Fq "Migrations were applied" "$output" || fail "did not say migrations were applied"
+grep -Fq "the new revision may be serving" "$output" || fail "did not warn that the new revision may serve"
+if grep -Fq "previous revision keeps serving" "$output"; then
+	fail "claimed the previous revision serves after the deploy step"
+fi
 
 case_name="release reports a build that does not finish"
 new_state "$c1" "$c2"
@@ -604,6 +626,22 @@ new_state "$c2" "$c2"
 jq -n --arg image "$repository:$c2-other" '[{id: "x", status: "QUEUED", images: [$image]}]' >"$state/ongoing.json"
 run rollback "$(rollback_request "$c1" "$c2")"
 expect_failure "Another keycast build is in progress"
+expect_untouched
+
+case_name="rollback stops when the service has no resource version"
+new_state "$c2" "$c2"
+jq 'del(.metadata.resourceVersion)' "$state/service.json" >"$state/s.tmp" && mv "$state/s.tmp" "$state/service.json"
+cp "$state/service.json" "$state/service-before.json"
+run rollback "$(rollback_request "$c1" "$c2")"
+expect_failure "The service has no resource version"
+expect_untouched
+
+case_name="release stops when the service has no resource version"
+new_state "$c1" "$c2"
+jq '.metadata.resourceVersion = ""' "$state/service.json" >"$state/s.tmp" && mv "$state/s.tmp" "$state/service.json"
+cp "$state/service.json" "$state/service-before.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "The service has no resource version"
 expect_untouched
 
 case_name="rollback stops when traffic is pinned to a named revision"
