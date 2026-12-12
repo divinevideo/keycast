@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 type BuildConfig = {
-  steps: { name: string; args?: string[] }[];
+  steps: { name: string; id?: string; entrypoint?: string; args?: string[] }[];
   images: string[];
 };
 
@@ -10,9 +10,12 @@ const config = Bun.YAML.parse(
   readFileSync(new URL("../../cloudbuild.yaml", import.meta.url), "utf8"),
 ) as BuildConfig;
 
-// Exercise the actual build/push/deploy arguments without contacting a registry
-// or deploying. Registry values represent distinct outputs of separate builds,
-// even when their source commit is identical (base images can change).
+// Exercise the actual build/push/release arguments without contacting a
+// registry or deploying. Registry values represent distinct outputs of
+// separate builds, even when their source commit is identical (base images
+// can change). The release helper steps (scripts/cloudrun-release.py) migrate
+// and deploy <repository>:<commit>-<build id>, pinned to the digest that tag
+// was pushed as; this checks that tag was pushed by this build first.
 function runBuild(
   registry: Map<string, string>,
   commit: string,
@@ -22,9 +25,14 @@ function runBuild(
     PROJECT_ID: "test-project",
     COMMIT_SHA: commit,
     BUILD_ID: buildId,
+    _SERVICE_RESOURCE_VERSION: "rv-1",
   };
   const expand = (value: string) =>
-    value.replace(/\$\{(PROJECT_ID|COMMIT_SHA|BUILD_ID)\}/g, (_, key) => values[key]);
+    value.replace(
+      /\$\{(PROJECT_ID|COMMIT_SHA|BUILD_ID|_SERVICE_RESOURCE_VERSION)\}/g,
+      (_, key) => values[key],
+    );
+  const repository = "us-central1-docker.pkg.dev/test-project/docker/keycast";
   const localImages = new Map<string, string>();
   let deployedImage: string | undefined;
 
@@ -41,10 +49,13 @@ function runBuild(
       } else {
         throw new Error(`Unsupported Docker operation: ${args[0]}`);
       }
-    } else if (args.includes("deploy") && args.includes("keycast")) {
-      deployedImage = args.find((arg) => arg.startsWith("--image="))?.slice(8);
-      expect(deployedImage).toBeDefined();
-      expect(registry.get(deployedImage!)).toBe(buildId);
+    } else if (step.entrypoint === "python3") {
+      expect(args[0]).toBe("scripts/cloudrun-release.py");
+      expect(args).toContain(`--commit=${commit}`);
+      expect(args).toContain(`--build-id=${buildId}`);
+      const image = `${repository}:${commit}-${buildId}`;
+      expect(registry.get(image)).toBe(buildId);
+      if (step.id === "deploy") deployedImage = image;
     }
   }
   for (const image of config.images.map(expand)) {
