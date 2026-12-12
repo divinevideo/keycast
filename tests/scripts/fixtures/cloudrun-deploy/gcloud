@@ -20,6 +20,11 @@
 #   FAKE_ROLLOUT_FAILS      1: the build's new revision does not become ready
 #   FAKE_UPLOAD_ALL         1: list-files-for-upload also lists ignored files
 #   FAKE_SUBMIT_FAILS       1: `builds submit` fails with no clear answer
+#   FAKE_ROLLOUT_DURING_REVISION_LIST  1: a competing rollout lands while
+#                           the revisions are listed for the first time
+#   FAKE_ROLLOUT_DURING_JOB_DESCRIBE   1: a competing rollout lands while
+#                           the migration job is read
+#   job.json                what `run jobs describe` prints
 set -euo pipefail
 
 state=${FAKE_STATE:?}
@@ -58,6 +63,16 @@ deploy_revision() {
 		| .status.traffic = [{revisionName: $name, percent: 100, latestRevision: true}]
 	' "$state/service.json" >"$state/service.tmp"
 	mv "$state/service.tmp" "$state/service.json"
+}
+
+# A release of the serving commit from another build: it still matches
+# expected_current_tag, so only the service state shows it.
+competing_rollout() {
+	local image commit
+	image=$(jq -r '.spec.template.spec.containers[0].image' "$state/service.json")
+	commit=${image##*:}
+	commit=${commit%%-*}
+	deploy_revision keycast-00009-competing "$repository:$commit-competing-build" "sha256:$(printf '9%.0s' {1..64})"
 }
 
 case "$1 $2" in
@@ -132,7 +147,14 @@ case "$1 $2" in
 "run revisions")
 	case "$3" in
 	describe) cat "$state/revisions/$4.json" ;;
-	list) jq -s . "$state"/revisions/*.json ;;
+	list)
+		jq -s . "$state"/revisions/*.json
+		# Another release of the expected commit lands right after this list.
+		if [[ "${FAKE_ROLLOUT_DURING_REVISION_LIST:-}" == 1 && ! -e "$state/competed" ]]; then
+			touch "$state/competed"
+			competing_rollout
+		fi
+		;;
 	*)
 		echo "fake gcloud: unexpected command: $*" >&2
 		exit 64
@@ -140,7 +162,13 @@ case "$1 $2" in
 	esac
 	;;
 "run jobs")
-	if [[ "$3 ${4:-}" == "executions list" ]]; then
+	if [[ "$3" == describe ]]; then
+		cat "$state/job.json"
+		if [[ "${FAKE_ROLLOUT_DURING_JOB_DESCRIBE:-}" == 1 && ! -e "$state/competed" ]]; then
+			touch "$state/competed"
+			competing_rollout
+		fi
+	elif [[ "$3 ${4:-}" == "executions list" ]]; then
 		limit=$(flag --limit "$@" || echo unlimited)
 		jq --arg limit "$limit" 'if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/executions.json"
 	else

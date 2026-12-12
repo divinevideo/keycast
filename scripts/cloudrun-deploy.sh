@@ -249,7 +249,7 @@ read_service() {
 
 	# A rollback's write is conditional on this value, and a release compares
 	# it before and after, so it is required before anything is changed.
-	[[ -n $(jq -r '.metadata.resourceVersion // ""' <<<"$service_json") ]] ||
+	[[ $(jq '.metadata.resourceVersion | type == "string" and length > 0' <<<"$service_json") == true ]] ||
 		die "The service has no resource version, so a change to it cannot be made conditional. Nothing was changed."
 
 	serving=$(jq -c '[.status.traffic[]? | select((.percent // 0) > 0)]' <<<"$service_json")
@@ -391,6 +391,45 @@ inspect_before_change() {
 	note "::endgroup::"
 }
 
+# The routing and rollout state that authorized a change. Two reads with the
+# same state have the same resource version, so nothing changed in between.
+service_state() {
+	jq -cS '{
+		resourceVersion: .metadata.resourceVersion,
+		generation: .metadata.generation,
+		observedGeneration: .status.observedGeneration,
+		ready: [.status.conditions[]? | select(.type == "Ready")][0].status,
+		latestCreated: .status.latestCreatedRevisionName,
+		latestReady: .status.latestReadyRevisionName,
+		specTraffic: .spec.traffic,
+		statusTraffic: .status.traffic
+	}' <<<"$service_json"
+}
+
+# The current pipeline runs keycast-migrate without setting its image, so the
+# job must run the image the build has just pushed as :latest. This checks the
+# job reference only. Which digest :latest resolves to when the execution
+# starts is not checked. Nothing from the job is printed: its metadata names
+# secrets and resources, and these logs are public.
+require_migration_job() {
+	local job_json
+
+	job_json=$(run_gcloud run jobs describe "$MIGRATE_JOB" --region="$REGION" --format=json 2>/dev/null) || job_json=""
+	jq -e 'type == "object"' <<<"$job_json" >/dev/null 2>&1 ||
+		die "Could not read the migration job. Nothing was changed."
+	if [[ $(jq '[.. | objects | .annotations? | objects | keys[]]
+		| any(. == "run.googleapis.com/binary-authorization-breakglass")' <<<"$job_json") != false ]]; then
+		stop "stopped. The migration job carries a Binary Authorization breakglass annotation. Nothing was changed." \
+			"The migration job carries a Binary Authorization breakglass annotation. Remove it by hand, then run again. Nothing was changed."
+	fi
+	if [[ $(jq --arg image "$IMAGE_REPOSITORY:latest" \
+		'(.spec.template.spec.template.spec.containers // []) as $c | ($c | length) == 1 and $c[0].image == $image' \
+		<<<"$job_json") != true ]]; then
+		stop "stopped. The migration job does not run \`$IMAGE_REPOSITORY:latest\`. Nothing was changed." \
+			"The migration job does not run $IMAGE_REPOSITORY:latest in a single container, which the build relies on. Nothing was changed."
+	fi
+}
+
 # Prints revision names, one per line.
 list_revisions() {
 	run_gcloud run revisions list --service="$SERVICE" --region="$REGION" --format=json |
@@ -506,7 +545,7 @@ release() {
 	local service_json serving_revision service_generation service_ready service_url
 	local revision_image revision_reference revision_digest revision_commit
 	local previous_revision previous_commit source_dir build_output build_id build_ids
-	local revisions_before new_revisions expected_image
+	local revisions_before new_revisions expected_image checked_state
 
 	validate
 	[[ "$rollback" != true ]] || die "This request is a rollback. Use the rollback command."
@@ -521,14 +560,32 @@ release() {
 	[[ -z $(git -C "$source_dir" status --porcelain --ignored) ]] ||
 		die "The source checkout has files that are not in source_sha. Nothing was changed."
 
+	# Listed before the state that authorizes the build is read, so the
+	# serving revision found next must already be in it. A revision created
+	# after this list is then this build's or a competing one.
+	revisions_before=$(list_revisions)
 	inspect_before_change
+	if ! grep -Fx -- "$previous_revision" <<<"$revisions_before" >/dev/null; then
+		stop "stopped. The serving revision changed while the run was starting. Nothing was changed." \
+			"Serving revision $previous_revision was not in the revision list taken before it was checked: another rollout landed during the checks. Nothing was changed."
+	fi
 	# Releasing a commit older than the serving one is a rollback that would
 	# also run migrations. Rollbacks have their own path.
 	if ! git_trusted merge-base --is-ancestor "$previous_commit" "$source_sha" 2>/dev/null; then
 		stop "stopped. The serving commit is not an ancestor of \`$source_sha\`. Nothing was changed." \
 			"The serving commit is not an ancestor of source_sha on main, so this release would move the service backwards or sideways. Use a rollback instead. Nothing was changed."
 	fi
-	revisions_before=$(list_revisions)
+	require_migration_job
+
+	# The last read before the build is submitted. It narrows the window in
+	# which a competing change goes unnoticed to the submission and the build
+	# itself. It does not make Cloud Build's deploy conditional.
+	checked_state=$(service_state)
+	read_service
+	if [[ $(service_state) != "$checked_state" || "$serving_revision" != "$previous_revision" ]]; then
+		stop "stopped. The service changed after it was checked. Nothing was changed." \
+			"The service changed after it was checked, so the checks no longer describe it. Nothing was changed."
+	fi
 
 	note "::group::Build, migrate, and deploy with bun run deploy"
 	# --async makes gcloud print the build ID and return, so the build is

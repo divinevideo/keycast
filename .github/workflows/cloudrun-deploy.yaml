@@ -55,7 +55,8 @@ on:
         type: string
 
 # One production release at a time. A queued run waits instead of cancelling
-# the one in progress. Builds started elsewhere are checked by the script.
+# the one in progress. This does not cover builds and changes made outside the
+# workflow: the script refuses to start next to them, but cannot lock them out.
 concurrency:
   group: keycast-cloudrun-production
   cancel-in-progress: false

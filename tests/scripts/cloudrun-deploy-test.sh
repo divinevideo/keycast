@@ -98,6 +98,16 @@ add_revision() {
 	}' >"$state/revisions/$1.json"
 }
 
+# migration_job IMAGE: keycast-migrate as `run jobs describe` prints it.
+migration_job() {
+	jq -n --arg image "$1" '{
+		metadata: {name: "keycast-migrate", annotations: {"run.googleapis.com/launch-stage": "GA"}},
+		spec: {template: {metadata: {annotations: {"run.googleapis.com/cloudsql-instances": "p:r:i"}},
+			spec: {template: {spec: {containers: [{image: $image,
+				env: [{name: "DATABASE_URL", valueFrom: {secretKeyRef: {name: "SECRET-NAME-PRIVATE", key: "latest"}}}]}]}}}}}
+	}'
+}
+
 # new_state SERVING_COMMIT TRUSTED_COMMIT [SOURCE_COMMIT]
 # Revisions exist for c0 up to the serving commit; the last one serves.
 new_state() {
@@ -112,6 +122,7 @@ new_state() {
 	: >"$state/summary"
 	: >"$state/github-output"
 	echo '[]' >"$state/ongoing.json"
+	migration_job "$repository:latest" >"$state/job.json"
 	echo '[{"status": {"completionTime": "2026-01-01T00:00:00Z"}}]' >"$state/executions.json"
 	for commit in "$c0" "$c1" "$c2"; do
 		name="keycast-0000$index-rev"
@@ -423,6 +434,63 @@ jq -n '[range(0; 50) | {status: {completionTime: "2026-01-01T00:00:00Z"}}] + [{s
 run release "$(forward "$c2" "$c1")"
 expect_failure "An earlier execution of the migration job has not finished"
 expect_untouched
+
+case_name="release stops when a competing rollout lands before the revision snapshot"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_ROLLOUT_DURING_REVISION_LIST=1
+expect_failure "was not in the revision list taken before it"
+reject_call "builds submit"
+
+case_name="release stops when a competing rollout lands after the checks"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_ROLLOUT_DURING_JOB_DESCRIBE=1
+expect_failure "The service changed after it was checked"
+reject_call "builds submit"
+
+case_name="release rereads the service right before submitting"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")"
+expect_success
+last_describe=$(grep -n '^run services describe' "$state/calls.log" | sed -n 2p | cut -d: -f1)
+submit_line=$(grep -n '^builds submit' "$state/calls.log" | cut -d: -f1)
+# Only the clean-source preflight runs between the reread and the submission.
+if [[ -z "$last_describe" || -z "$submit_line" ]] ||
+	sed -n "$((last_describe + 1)),$((submit_line - 1))p" "$state/calls.log" | grep -qv '^meta list-files-for-upload'; then
+	fail "the service was not read again right before the build was submitted"
+fi
+
+case_name="release stops when the service resource version is not a string"
+new_state "$c1" "$c2"
+jq '.metadata.resourceVersion = 7' "$state/service.json" >"$state/s.tmp" && mv "$state/s.tmp" "$state/service.json"
+cp "$state/service.json" "$state/service-before.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "The service has no resource version"
+expect_untouched
+
+while IFS='|' read -r case_name job message; do
+	new_state "$c1" "$c2"
+	case "$job" in
+	pinned) migration_job "$repository:$c1-build@sha256:$(printf 'a%.0s' {1..64})" >"$state/job.json" ;;
+	foreign) migration_job "elsewhere.example/keycast:latest" >"$state/job.json" ;;
+	breakglass) migration_job "$repository:latest" |
+		jq '.spec.template.metadata.annotations["run.googleapis.com/binary-authorization-breakglass"] = "x"' >"$state/job.json" ;;
+	two) migration_job "$repository:latest" |
+		jq '.spec.template.spec.template.spec.containers += [{image: "sidecar"}]' >"$state/job.json" ;;
+	missing) echo 'not json' >"$state/job.json" ;;
+	esac
+	run release "$(forward "$c2" "$c1")"
+	expect_failure "$message"
+	expect_untouched
+	if grep -Fq "SECRET-NAME-PRIVATE" "$output" "$state/summary"; then
+		fail "job metadata reached the output"
+	fi
+done <<'CASES'
+release stops when the migration job is pinned to another image|pinned|The migration job does not run
+release stops when the migration job uses another repository|foreign|The migration job does not run
+release stops when the migration job has two containers|two|The migration job does not run
+release stops when the migration job carries a breakglass annotation|breakglass|The migration job carries a Binary Authorization breakglass annotation
+release stops when the migration job cannot be read|missing|Could not read the migration job
+CASES
 
 case_name="release ignores running builds of other images"
 new_state "$c1" "$c2"
