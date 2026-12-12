@@ -2,10 +2,11 @@
 #
 # Runs on a `cloudrun-deploy` repository dispatch or a manual run from main. A
 # release runs `bun run deploy`, the same path as a manual deploy, on the
-# requested commit of main: the clean-source preflight, then cloudbuild.yaml
-# (build, push <sha>-<build id>, keycast-migrate, deploy, smoke test). A
-# rollback builds nothing and runs no migrations: it puts the image of an
-# earlier revision back into service. The steps live in
+# requested commit of main, with the service resource version it checked: the
+# clean-source preflight, then cloudbuild.yaml (build, push <sha>-<build id>,
+# keycast-migrate pinned to that digest, a deploy conditional on that resource
+# version, smoke test). A rollback builds nothing and runs no migrations: it
+# puts the image of an earlier revision back into service. The steps live in
 # scripts/cloudrun-deploy.sh, always taken from the commit this event was sent
 # for, never from the commit being released.
 #
@@ -56,7 +57,8 @@ on:
 
 # One production release at a time. A queued run waits instead of cancelling
 # the one in progress. This does not cover builds and changes made outside the
-# workflow: the script refuses to start next to them, but cannot lock them out.
+# workflow: the script refuses to start next to them, and the build's writes
+# are conditional on the state it checked, so it does not overwrite them.
 concurrency:
   group: keycast-cloudrun-production
   cancel-in-progress: false

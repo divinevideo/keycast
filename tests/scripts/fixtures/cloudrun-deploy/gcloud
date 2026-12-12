@@ -1,35 +1,36 @@
 #!/usr/bin/env bash
 # Fake gcloud for cloudrun-deploy-test.sh. State lives in $FAKE_STATE:
-#   service.json         the service, as `run services describe` prints it
-#   revisions/NAME.json  one file per revision, as `run revisions describe` prints it
-#   builds/ID.json       one file per submitted build, as `builds describe` prints it
-#   ongoing.json         what `builds list --ongoing` prints
-#   executions.json      what `run jobs executions list` prints
-#   calls.log            one line per invocation
+#   service.json           the service, as `run services describe` prints it
+#   revisions/NAME.json    one file per revision, as `run revisions describe` prints it
+#   builds/ID.json         one file per submitted build, as `builds describe` prints it
+#   registry.json          pushed tags and their digests
+#   ongoing.json           builds `builds list` filters
+#   job.json               what `run jobs describe` prints
+#   executions.json        finished executions from before the test
+#   executions/NAME.json   executions started by a job PUT (see the fake curl)
+#   calls.log              one line per invocation
 #
-# `builds submit` stands in for the remote build: it records the build and,
-# when the build succeeds, plays the deploy step of cloudbuild.yaml by making a
-# new revision of `<repository>:<commit>-<build id>` the one serving.
+# `builds submit` plays the submitted cloudbuild.yaml: see cloudbuild-runner.
+# `beta run deploy` only answers --dry-run, so an unconditional deploy fails.
 #
 # Fake knobs (environment):
-#   FAKE_BUILD_STATUS       final status of a submitted build (default SUCCESS)
-#   FAKE_BUILD_FAILED_STEP  index of the failing step when the build fails
-#   FAKE_BUILD_DEPLOYS      0: a successful build leaves the service as it was
-#   FAKE_BUILD_PRINTS_ID    0: `builds submit` prints no build ID
-#   FAKE_RACE               1: another release deploys right after this build
-#   FAKE_ROLLOUT_FAILS      1: the build's new revision does not become ready
-#   FAKE_UPLOAD_ALL         1: list-files-for-upload also lists ignored files
-#   FAKE_SUBMIT_FAILS       1: `builds submit` fails with no clear answer
-#   FAKE_ROLLOUT_DURING_REVISION_LIST  1: a competing rollout lands while
-#                           the revisions are listed for the first time
-#   FAKE_ROLLOUT_DURING_JOB_DESCRIBE   1: a competing rollout lands while
-#                           the migration job is read
-#   job.json                what `run jobs describe` prints
+#   FAKE_UPLOAD_ALL                    1: list-files-for-upload also lists ignored files
+#   FAKE_SUBMIT_FAILS                  1: `builds submit` fails with no clear answer
+#   FAKE_ROLLOUT_DURING_REVISION_LIST  1: a competing rollout lands while the
+#                                      revisions are listed for the first time
+#   FAKE_ROLLOUT_DURING_BUILD_LIST     1: ... while the builds are listed
+#   FAKE_ROLLOUT_DURING_JOB_DESCRIBE   1: ... while the migration job is first read
+#   FAKE_ROLLOUT_DURING_DRY_RUN        1: ... right after the dry run renders
+#   FAKE_MOVE_SERVICE_DURING_MIGRATION 1: ... while the migration execution is read
+#   FAKE_DRY_RUN                       no-rv | other-name | other-image | split
+#   FAKE_EXECUTION_APPEARS             1: an unfinished execution appears once
+#                                      the build starts reading executions
 set -euo pipefail
 
 state=${FAKE_STATE:?}
 printf '%s\n' "$*" >>"$state/calls.log"
 repository=us-central1-docker.pkg.dev/openvine-co/docker/keycast
+fixtures=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 flag() {
 	local name=$1 arg
@@ -43,7 +44,12 @@ flag() {
 	return 1
 }
 
-# deploy_revision NAME IMAGE DIGEST: what `gcloud run deploy` does to the fake.
+# Runs once per test state for the named event.
+once() {
+	[[ ! -e "$state/once-$1" ]] && touch "$state/once-$1"
+}
+
+# deploy_revision NAME IMAGE DIGEST: what a deploy outside this run does.
 deploy_revision() {
 	local count
 	count=$(find "$state/revisions" -name '*.json' | wc -l)
@@ -75,6 +81,11 @@ competing_rollout() {
 	deploy_revision keycast-00009-competing "$repository:$commit-competing-build" "sha256:$(printf '9%.0s' {1..64})"
 }
 
+unexpected() {
+	echo "fake gcloud: unexpected command: $*" >&2
+	exit 64
+}
+
 case "$1 $2" in
 "auth print-access-token")
 	echo "fake-access-token"
@@ -91,39 +102,7 @@ case "$1 $2" in
 		echo "ERROR: (gcloud.builds.submit) connection reset" >&2
 		exit 1
 	fi
-	commit=$(flag --substitutions "$@")
-	commit=${commit#COMMIT_SHA=}
-	id=${FAKE_BUILD_ID:-0f3c9a1e-1111-4222-8333-444455556666}
-	printf '%s\n' "$PWD" >"$state/submit-dir"
-	result=${FAKE_BUILD_STATUS:-SUCCESS}
-	jq -n --arg id "$id" --arg commit "$commit" --arg result "$result" \
-		--argjson failed "${FAKE_BUILD_FAILED_STEP:-99}" '
-		["build", "push", "push-latest", "run-migrations", "deploy", "smoke"] as $names
-		| {id: $id, status: $result, substitutions: {COMMIT_SHA: $commit},
-			steps: [range(0; 6) as $i | {
-				id: (if $names[$i] == "run-migrations" then "run-migrations" else null end),
-				name: "gcr.io/example/\($names[$i])",
-				status: (if $result == "SUCCESS" then "SUCCESS"
-					elif $result == "WORKING" then (if $i == 0 then "WORKING" else "QUEUED" end)
-					elif $i < $failed then "SUCCESS" elif $i == $failed then "FAILURE" else "QUEUED" end)
-			} | del(.id | nulls)]}' >"$state/builds/$id.json"
-	# The deploy step is step 4. A build can still fail after every step has
-	# succeeded, for example while pushing its top-level images.
-	if [[ ("$result" == SUCCESS || ("$result" == FAILURE && ${FAKE_BUILD_FAILED_STEP:-99} -gt 4)) && "${FAKE_BUILD_DEPLOYS:-1}" == 1 ]]; then
-		deploy_revision keycast-00010-new "$repository:$commit-$id" "sha256:$(printf 'e%.0s' {1..64})"
-		if [[ "${FAKE_ROLLOUT_FAILS:-}" == 1 ]]; then
-			# The new revision never became ready; the old one keeps traffic.
-			jq '.status.latestCreatedRevisionName = "keycast-00010-new" | .status.conditions[0].status = "False"
-				| .status.traffic = (input | .status.traffic)' "$state/service.json" "$state/service-before.json" >"$state/service.tmp"
-			mv "$state/service.tmp" "$state/service.json"
-		fi
-		if [[ "${FAKE_RACE:-}" == 1 ]]; then
-			deploy_revision keycast-00011-other "$repository:$commit-other-build" "sha256:$(printf 'f%.0s' {1..64})"
-		fi
-	fi
-	if [[ "${FAKE_BUILD_PRINTS_ID:-1}" == 1 ]]; then
-		printf '%s\n' "$id"
-	fi
+	exec "$fixtures/cloudbuild-runner" "${@:3}"
 	;;
 "builds describe")
 	cat "$state/builds/$3.json"
@@ -139,19 +118,25 @@ case "$1 $2" in
 	if [[ "$(flag --filter "$@" || true)" == "status:(PENDING QUEUED WORKING)" ]]; then
 		statuses=${statuses:-'["PENDING","QUEUED","WORKING"]'}
 	fi
-	[[ -n "$statuses" ]] || {
-		echo "fake gcloud: unexpected builds list: $*" >&2
-		exit 64
-	}
+	[[ -n "$statuses" ]] || unexpected "$@"
 	limit=$(flag --limit "$@" || echo 50)
 	jq --argjson statuses "$statuses" --arg limit "$limit" '[.[] | select(.status as $s | $statuses | index($s))]
 		| if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/ongoing.json"
+	if [[ "${FAKE_ROLLOUT_DURING_BUILD_LIST:-}" == 1 ]] && once build-list; then
+		competing_rollout
+	fi
+	;;
+"artifacts docker")
+	[[ "$3 $4" == "images describe" ]] || unexpected "$@"
+	digest=$(jq -r --arg ref "$5" '.[$ref] // ""' "$state/registry.json")
+	[[ -n "$digest" ]] || {
+		echo "ERROR: image not found" >&2
+		exit 1
+	}
+	jq -n --arg digest "$digest" '{image_summary: {digest: $digest}}'
 	;;
 "run services")
-	[[ "$3" == describe ]] || {
-		echo "fake gcloud: unexpected command: $*" >&2
-		exit 64
-	}
+	[[ "$3" == describe ]] || unexpected "$@"
 	cat "$state/service.json"
 	;;
 "run revisions")
@@ -160,34 +145,62 @@ case "$1 $2" in
 	list)
 		jq -s . "$state"/revisions/*.json
 		# Another release of the expected commit lands right after this list.
-		if [[ "${FAKE_ROLLOUT_DURING_REVISION_LIST:-}" == 1 && ! -e "$state/competed" ]]; then
-			touch "$state/competed"
+		if [[ "${FAKE_ROLLOUT_DURING_REVISION_LIST:-}" == 1 ]] && once revision-list; then
 			competing_rollout
 		fi
 		;;
-	*)
-		echo "fake gcloud: unexpected command: $*" >&2
-		exit 64
-		;;
+	*) unexpected "$@" ;;
 	esac
 	;;
 "run jobs")
-	if [[ "$3" == describe ]]; then
+	case "$3 ${4:-}" in
+	"describe keycast-migrate")
 		cat "$state/job.json"
-		if [[ "${FAKE_ROLLOUT_DURING_JOB_DESCRIBE:-}" == 1 && ! -e "$state/competed" ]]; then
-			touch "$state/competed"
+		if [[ "${FAKE_ROLLOUT_DURING_JOB_DESCRIBE:-}" == 1 ]] && once job-describe; then
 			competing_rollout
 		fi
-	elif [[ "$3 ${4:-}" == "executions list" ]]; then
-		limit=$(flag --limit "$@" || echo unlimited)
-		jq --arg limit "$limit" 'if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/executions.json"
-	else
-		echo "fake gcloud: unexpected command: $*" >&2
-		exit 64
+		;;
+	"executions list")
+		[[ "$(flag --job "$@")" == keycast-migrate && "$(flag --limit "$@")" == unlimited ]] || unexpected "$@"
+		if [[ "${FAKE_EXECUTION_APPEARS:-}" == 1 && -e "$state/build-started" ]]; then
+			jq -n '{metadata: {name: "keycast-migrate-other"}, status: {}}' >"$state/executions/keycast-migrate-other.json"
+		fi
+		shopt -s nullglob
+		jq -s '.[0] + .[1:]' "$state/executions.json" "$state"/executions/*.json
+		;;
+	"executions describe")
+		[[ -e "$state/executions/$5.json" ]] || {
+			echo "ERROR: not found" >&2
+			exit 1
+		}
+		cat "$state/executions/$5.json"
+		if [[ "${FAKE_MOVE_SERVICE_DURING_MIGRATION:-}" == 1 ]] && once migration; then
+			competing_rollout
+		fi
+		;;
+	*) unexpected "$@" ;;
+	esac
+	;;
+"beta run")
+	[[ "$3 ${4:-}" == "deploy keycast" && " $* " == *" --dry-run "* ]] || unexpected "$@"
+	printf '%s\n' "${@:5}" >"$state/dry-run-args"
+	image=$(flag --image "$@")
+	# Like the server's dry run: the service as it would be, with the read
+	# resource version and its status.
+	jq --arg image "$image" --arg mode "${FAKE_DRY_RUN:-}" '
+		.spec.template.spec.containers[0].image = $image
+		| .spec.template.metadata.annotations["client.knative.dev/user-image"] = $image
+		| .spec.traffic = [{percent: 100, latestRevision: true}]
+		| if $mode == "no-rv" then del(.metadata.resourceVersion)
+			elif $mode == "other-name" then .metadata.name = "other"
+			elif $mode == "other-image" then .spec.template.spec.containers[0].image = "elsewhere.example/keycast:x"
+			elif $mode == "split" then .spec.traffic = [{percent: 90, latestRevision: true}, {percent: 10, revisionName: "x"}]
+			else . end' "$state/service.json"
+	if [[ "${FAKE_ROLLOUT_DURING_DRY_RUN:-}" == 1 ]] && once dry-run; then
+		competing_rollout
 	fi
 	;;
 *)
-	echo "fake gcloud: unexpected command: $*" >&2
-	exit 64
+	unexpected "$@"
 	;;
 esac

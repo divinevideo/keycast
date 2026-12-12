@@ -2,15 +2,24 @@
 # Fake curl for cloudrun-deploy-test.sh.
 #
 # A GET is a health check: the URL is logged and the status is as told.
-# A PUT is a Cloud Run service replace. Like the real API it answers 409
-# unless the body carries the service's current metadata.resourceVersion.
-# Arguments are logged so the test can check that no token reaches them.
+# A PUT replaces the keycast service or the keycast-migrate job. Like the real
+# API it answers 409 unless the body carries the resource's current
+# metadata.resourceVersion. A job PUT with spec.runExecutionToken starts the
+# execution keycast-migrate-<token>, which finishes at once unless told.
+# Arguments are logged so the test can check that no token reaches them; the
+# token must arrive in a --config file or on standard input.
 #
 # Fake knobs (environment):
 #   FAKE_SMOKE_STATUS     status of every GET (default 200)
-#   FAKE_DEPLOYED_DIGEST  digest the replaced revision ends up running
-#   FAKE_REPLACE_STATUS   lost: the write applies but no answer comes back
+#   FAKE_DEPLOYED_DIGEST  digest the new service revision ends up running
+#   FAKE_ROLLOUT_FAILS    1: the new service revision does not become ready
+#   FAKE_REPLACE_STATUS   lost: the service write applies but no answer comes back
 #   FAKE_MOVE_SERVICE_BEFORE_PUT  file the service becomes just before the write
+#   FAKE_JOB_PUT_STATUS   lost: the job write applies but no answer comes back;
+#                         a status code: the write is refused with it
+#   FAKE_MOVE_JOB_BEFORE_PUT  1: the job changes just before the write
+#   FAKE_EXECUTION        succeeded (default) | failed | pending
+#   FAKE_EXECUTION_IMAGE  image the started execution reports it ran
 set -euo pipefail
 
 state=${FAKE_STATE:?}
@@ -19,12 +28,14 @@ printf '%s\n' "$*" >>"$state/curl-args.log"
 method=GET
 body=""
 output=/dev/null
+config=""
 url=${!#}
 while (($# > 0)); do
 	case "$1" in
 	--request) method=$2 ;;
 	--data-binary) body=${2#@} ;;
 	--output) output=$2 ;;
+	--config) config=$2 ;;
 	esac
 	shift
 done
@@ -35,40 +46,119 @@ if [[ "$method" != PUT ]]; then
 	exit 0
 fi
 
-printf '%s\n' "$url" >"$state/put-url"
-# Something else changes the service between the run's read and this write.
-if [[ -n "${FAKE_MOVE_SERVICE_BEFORE_PUT:-}" ]]; then
-	cp "$FAKE_MOVE_SERVICE_BEFORE_PUT" "$state/service.json"
+if [[ "$config" == - ]]; then
+	config=/dev/stdin
 fi
-cp "$body" "$state/put-body.json"
-
-if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/service.json") ]]; then
-	echo '{"error": {"code": 409, "message": "PRIVATE-DETAIL"}}' >"$output"
-	printf '409'
+if [[ -n "$config" ]] && grep -Fxq 'header = "Authorization: Bearer fake-access-token"' "$config"; then
+	echo authorized >>"$state/curl-auth.log"
+else
+	printf '401'
 	exit 0
 fi
 
-image=$(jq -r '.spec.template.spec.containers[0].image' "$body")
-digest=${FAKE_DEPLOYED_DIGEST:-${image##*@}}
-jq -n --arg image "$image" --arg digest "$digest" '{
-	metadata: {name: "keycast-00020-rollback", creationTimestamp: "2026-12-09T00:00:00Z"},
-	spec: {containers: [{image: $image}]},
-	status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
-		conditions: [{type: "Ready", status: "True"}]}
-}' >"$state/revisions/keycast-00020-rollback.json"
-jq --slurpfile body "$body" '
-	.metadata.generation += 1
-	| .metadata.resourceVersion = "after-replace"
-	| .spec = $body[0].spec
-	| .status.observedGeneration = .metadata.generation
-	| .status.latestCreatedRevisionName = "keycast-00020-rollback"
-	| .status.latestReadyRevisionName = "keycast-00020-rollback"
-	| .status.traffic = [$body[0].spec.traffic[] | if .latestRevision then . + {revisionName: "keycast-00020-rollback"} else . end]
-' "$state/service.json" >"$state/service.tmp"
-mv "$state/service.tmp" "$state/service.json"
-cp "$state/service.json" "$output"
-if [[ "${FAKE_REPLACE_STATUS:-200}" == lost ]]; then
-	printf '000'
-	exit 28
-fi
-printf '200'
+reject() {
+	echo '{"error": {"code": '"$1"', "message": "PRIVATE-DETAIL"}}' >"$output"
+	printf '%s' "$1"
+	exit 0
+}
+
+put_job() {
+	local token image name done_at completed
+
+	if [[ "${FAKE_MOVE_JOB_BEFORE_PUT:-}" == 1 ]]; then
+		jq '.metadata.resourceVersion = "job-rv-moved"' "$state/job.json" >"$state/job.tmp"
+		mv "$state/job.tmp" "$state/job.json"
+	fi
+	cp "$body" "$state/job-put-body.json"
+	case "${FAKE_JOB_PUT_STATUS:-}" in
+	[0-9][0-9][0-9]) reject "$FAKE_JOB_PUT_STATUS" ;;
+	esac
+	if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/job.json") ]]; then
+		reject 409
+	fi
+
+	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
+	image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$body")
+	if [[ -n "$token" ]]; then
+		name="keycast-migrate-$token"
+		done_at="2026-12-12T00:00:00Z" completed=True
+		case "${FAKE_EXECUTION:-succeeded}" in
+		failed) completed=False ;;
+		pending) done_at="" completed=Unknown ;;
+		esac
+		jq -n --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-$image}" --arg finished "$done_at" --arg completed "$completed" '{
+			metadata: {name: $name},
+			spec: {template: {spec: {containers: [{image: $image}]}}},
+			status: ({conditions: [{type: "Completed", status: $completed}]}
+				+ (if $finished == "" then {} else {completionTime: $finished} end))
+		}' >"$state/executions/$name.json"
+	fi
+	jq --slurpfile body "$body" '.spec = $body[0].spec | .metadata.generation += 1 | .metadata.resourceVersion = "job-rv-after"' \
+		"$state/job.json" >"$state/job.tmp"
+	mv "$state/job.tmp" "$state/job.json"
+	cp "$state/job.json" "$output"
+	if [[ "${FAKE_JOB_PUT_STATUS:-}" == lost ]]; then
+		printf '000'
+		exit 28
+	fi
+	printf '200'
+}
+
+put_service() {
+	local generation revision image digest
+
+	# Something else changes the service between the run's read and this write.
+	if [[ -n "${FAKE_MOVE_SERVICE_BEFORE_PUT:-}" ]]; then
+		cp "$FAKE_MOVE_SERVICE_BEFORE_PUT" "$state/service.json"
+	fi
+	cp "$body" "$state/put-body.json"
+	if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/service.json") ]]; then
+		reject 409
+	fi
+
+	generation=$(($(jq '.metadata.generation' "$state/service.json") + 1))
+	revision="keycast-put-$generation"
+	image=$(jq -r '.spec.template.spec.containers[0].image' "$body")
+	digest=${FAKE_DEPLOYED_DIGEST:-${image##*@}}
+	jq -n --arg name "$revision" --arg image "$image" --arg digest "$digest" '{
+		metadata: {name: $name, creationTimestamp: "2026-12-12T00:00:00Z"},
+		spec: {containers: [{image: $image}]},
+		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
+			conditions: [{type: "Ready", status: "True"}]}
+	}' >"$state/revisions/$revision.json"
+	jq --slurpfile body "$body" --arg revision "$revision" --arg fails "${FAKE_ROLLOUT_FAILS:-}" '
+		.metadata.generation += 1
+		| .metadata.resourceVersion = "after-replace"
+		| .spec = $body[0].spec
+		| .status.observedGeneration = .metadata.generation
+		| .status.latestCreatedRevisionName = $revision
+		| if $fails == "1" then
+			.status.conditions = [{type: "Ready", status: "False"}]
+		else
+			.status.latestReadyRevisionName = $revision
+			| .status.traffic = [$body[0].spec.traffic[] | if .latestRevision then . + {revisionName: $revision} else . end]
+		end
+	' "$state/service.json" >"$state/service.tmp"
+	mv "$state/service.tmp" "$state/service.json"
+	cp "$state/service.json" "$output"
+	if [[ "${FAKE_REPLACE_STATUS:-200}" == lost ]]; then
+		printf '000'
+		exit 28
+	fi
+	printf '200'
+}
+
+case "$url" in
+https://us-central1-run.googleapis.com/apis/serving.knative.dev/v1/namespaces/openvine-co/services/keycast)
+	printf '%s\n' "$url" >"$state/put-url"
+	put_service
+	;;
+https://us-central1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/openvine-co/jobs/keycast-migrate)
+	printf '%s\n' "$url" >"$state/job-put-url"
+	put_job
+	;;
+*)
+	echo "fake curl: unexpected PUT" >&2
+	exit 64
+	;;
+esac
