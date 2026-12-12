@@ -346,7 +346,7 @@ A rollback:
 
 1. Applies release steps 1, 2, and 4.
 2. Finds the newest ready revision whose image is `<source_sha>-<build-id>` from the image repository and takes its digest. If none exists, the run stops: the image cannot be verified.
-3. Replaces the service with the copy read in step 1, changed only in its image, set to that digest. The write carries the copy's resource version, so Cloud Run rejects it if anything changed the service in between. Traffic stays on the latest revision, so later releases keep working.
+3. Replaces the service with the copy read in step 1, changed only in its image, set to that digest. The write carries the copy's resource version, so Cloud Run rejects it if anything changed the service in between. Traffic stays on the latest revision and zero-percent tags keep their revisions, so later releases keep working.
 4. Waits for the rollout, confirms the serving revision runs that digest, and runs the same health checks.
 
 Setup requirements (none of this is provisioned by this change; check each account before enabling the workflow):

@@ -282,18 +282,32 @@ read_service() {
 	if [[ $(jq "$ROUTES_DEF"' (.spec.traffic | routes) == (.status.traffic | routes)' <<<"$service_json") != true ]]; then
 		die "The service's requested traffic does not match the traffic in effect. Finish or undo the pending change, then run again."
 	fi
-	# A zero-percent tag that follows the latest revision would move to the
-	# revision this run creates. Tags on named revisions keep their target.
-	if [[ $(jq '[.spec.traffic[]? | select((.percent // 0) == 0 and (.latestRevision // false))] | length' <<<"$service_json") != 0 ]]; then
-		die "A tag follows the latest revision, so this run would move it. Point it at a named revision by hand, then run again."
-	fi
-
 	# Cloud Run keeps a named-revision assignment across later deploys, so a
 	# new revision would get no traffic. Routing back to the latest revision
 	# is left to a person: see docs/DEPLOYMENT.md.
 	if [[ $(jq -r '.[0].latestRevision // false' <<<"$serving") != true ]]; then
 		die "Traffic is pinned to a named revision, as after a manual rollback. Route traffic to the latest revision by hand (docs/DEPLOYMENT.md), then run again."
 	fi
+
+	# Every other route must be a zero-percent tag on a named revision, which
+	# keeps its target. A tag that follows the latest revision, the serving
+	# route's included, would move to the revision this run creates. The same
+	# checks as check_routes in scripts/cloudrun-release.py.
+	case $(jq -r "$ROUTES_DEF"' .spec.traffic | routes
+		| (map(select(.percent == 0) | .tag)) as $tags
+		| if any(.[]; .percent > 0 and .tag != "") then "tagged-serving"
+		elif any($tags[]; . == "") then "untagged"
+		elif ($tags | length) != ($tags | unique | length) then "duplicate"
+		elif any(.[]; (.latest | not) and ((.revision | type) != "string" or .revision == "")) then "unnamed"
+		elif any(.[]; .percent == 0 and .latest) then "latest-tag"
+		else "ok" end' <<<"$service_json") in
+	ok) ;;
+	tagged-serving) die "The route serving traffic carries a tag, which this run would move to another revision. Remove it by hand, then run again." ;;
+	untagged) die "A zero-percent route has no tag. Remove it by hand, then run again." ;;
+	duplicate) die "A traffic tag is used twice. Fix the routes by hand, then run again." ;;
+	unnamed) die "A traffic route names no revision. Fix the routes by hand, then run again." ;;
+	*) die "A tag follows the latest revision, so this run would move it. Point it at a named revision by hand, then run again." ;;
+	esac
 
 	serving_revision=$(jq -r '.[0].revisionName // ""' <<<"$serving")
 	service_url=$(jq -r '.status.url // ""' <<<"$service_json")

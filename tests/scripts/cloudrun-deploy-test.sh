@@ -1220,42 +1220,51 @@ expect_success
 [[ $(routes "$state/service.json") == '[[0,"canary",false,"keycast-00001-rev"],[100,"",true,"keycast-put-8"]]' ]] ||
 	fail "traffic after the rollback: $(routes "$state/service.json")"
 
-case_name="rollback refuses a tag that follows the latest revision"
-new_state "$c2" "$c2"
-with_tag latest
-run rollback "$(rollback_request "$c1" "$c2")"
-expect_failure "A tag follows the latest revision"
-expect_untouched
-
 case_name="rollback fails when a tag is lost"
 new_state "$c2" "$c2"
 with_tag
 run rollback "$(rollback_request "$c1" "$c2")" FAKE_TAGS_LOST=1
 expect_failure "requested traffic does not match the traffic in effect"
 
-while IFS='|' read -r case_name setup message; do
-	new_state "$c1" "$c2"
-	case "$setup" in
-	latest-tag) with_tag latest ;;
-	tagged-serving) jq '.spec.traffic[0].tag = "live" | .status.traffic[0].tag = "live"' "$state/service.json" >"$state/s.tmp" &&
-		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
-	pending-tag) with_tag && jq '.status.traffic |= map(select(.tag | not))' "$state/service.json" >"$state/s.tmp" &&
-		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
-	empty-target) with_tag "" ;;
-	untagged-zero) jq '.spec.traffic += [{revisionName: "keycast-00001-rev", percent: 0}]
-		| .status.traffic += [{revisionName: "keycast-00001-rev", percent: 0}]' "$state/service.json" >"$state/s.tmp" &&
-		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
-	esac
-	manual_deploy
-	expect_failure "$message"
-	reject_call "builds submit"
-	expect_untouched
+# Release, rollback and a manual bun run deploy refuse the same routes
+# before anything is submitted or written.
+set_traffic() {
+	jq --argjson spec "$1" --argjson status "$2" '.spec.traffic = $spec | .status.traffic = $status' \
+		"$state/service.json" >"$state/s.tmp"
+	mv "$state/s.tmp" "$state/service.json"
+	cp "$state/service.json" "$state/service-before.json"
+}
+while IFS='|' read -r name setup message; do
+	for kind in manual release rollback; do
+		case_name="$kind $name"
+		if [[ $kind == rollback ]]; then new_state "$c2" "$c2"; else new_state "$c1" "$c2"; fi
+		serving=$(jq -c '.status.traffic[0]' "$state/service.json")
+		case "$setup" in
+		latest-tag) with_tag latest ;;
+		tagged-serving) set_traffic '[{"percent": 100, "latestRevision": true, "tag": "live"}]' \
+			"[$(jq -c '. + {tag: "live"}' <<<"$serving")]" ;;
+		pending-tag) with_tag && set_traffic "$(jq -c .spec.traffic "$state/service.json")" "[$serving]" ;;
+		empty-target) with_tag "" ;;
+		untagged-zero) set_traffic '[{"percent": 100, "latestRevision": true}, {"revisionName": "keycast-00001-rev", "percent": 0}]' \
+			"[$serving, {\"revisionName\": \"keycast-00001-rev\", \"percent\": 0}]" ;;
+		duplicate-tag) set_traffic '[{"percent": 100, "latestRevision": true}, {"tag": "a", "revisionName": "keycast-00001-rev"}, {"tag": "a", "revisionName": "keycast-00002-rev"}]' \
+			"[$serving, {\"tag\": \"a\", \"revisionName\": \"keycast-00001-rev\"}, {\"tag\": \"a\", \"revisionName\": \"keycast-00002-rev\"}]" ;;
+		esac
+		case $kind in
+		manual) manual_deploy ;;
+		release) run release "$(forward "$c2" "$c1")" ;;
+		rollback) run rollback "$(rollback_request "$c1" "$c2")" ;;
+		esac
+		expect_failure "$message"
+		expect_untouched
+	done
 done <<'CASES'
-manual bun run deploy refuses a tag that follows the latest revision|latest-tag|A tag follows the latest revision
-manual bun run deploy refuses a tag on the serving route|tagged-serving|The route serving traffic carries a tag
-manual bun run deploy refuses a pending tag change|pending-tag|requested traffic does not match the traffic in effect
-manual bun run deploy refuses an untagged zero-percent route|untagged-zero|A zero-percent route has no tag
-manual bun run deploy refuses a tag without a revision|empty-target|A traffic route names no revision
+refuses a tag that follows the latest revision|latest-tag|A tag follows the latest revision
+refuses a tag on the serving route|tagged-serving|The route serving traffic carries a tag
+refuses a pending tag change|pending-tag|requested traffic does not match the traffic in effect
+refuses an untagged zero-percent route|untagged-zero|A zero-percent route has no tag
+refuses a tag without a revision|empty-target|A traffic route names no revision
+refuses a tag used twice|duplicate-tag|A traffic tag is used twice
 CASES
 
 while IFS='|' read -r case_name mode; do
