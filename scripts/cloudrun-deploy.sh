@@ -47,6 +47,16 @@ readonly BUILD_ID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 # The tag cloudbuild.yaml gives every image: <full commit>-<build id>.
 readonly BUILD_TAG_RE='^([0-9a-f]{40})-([A-Za-z0-9-]+)$'
 
+# Normalized traffic routes: a route that follows the latest revision has no
+# fixed revision, whatever revisionName the status reports for it.
+# shellcheck disable=SC2016 # jq program.
+readonly ROUTES_DEF='def routes: [.[]? | {
+	percent: (.percent // 0),
+	tag: (.tag // ""),
+	latest: (.latestRevision // false),
+	revision: (if .latestRevision then null else .revisionName end)
+}] | sort;'
+
 readonly REQUIRED_VARIABLES=(
 	GCP_WIF_PROVIDER_CLOUDRUN_PROD
 	GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD
@@ -269,16 +279,13 @@ read_service() {
 
 	# The requested routing, tagged entries included, must be the routing in
 	# effect, or the next write would carry a traffic change nobody checked.
-	if [[ $(jq '
-		def routes: [.[]? | {
-			percent: (.percent // 0),
-			tag: (.tag // ""),
-			latest: (.latestRevision // false),
-			revision: (if .latestRevision then null else .revisionName end)
-		}];
-		(.spec.traffic | routes) == (.status.traffic | routes)
-	' <<<"$service_json") != true ]]; then
+	if [[ $(jq "$ROUTES_DEF"' (.spec.traffic | routes) == (.status.traffic | routes)' <<<"$service_json") != true ]]; then
 		die "The service's requested traffic does not match the traffic in effect. Finish or undo the pending change, then run again."
+	fi
+	# A zero-percent tag that follows the latest revision would move to the
+	# revision this run creates. Tags on named revisions keep their target.
+	if [[ $(jq '[.spec.traffic[]? | select((.percent // 0) == 0 and (.latestRevision // false))] | length' <<<"$service_json") != 0 ]]; then
+		die "A tag follows the latest revision, so this run would move it. Point it at a named revision by hand, then run again."
 	fi
 
 	# Cloud Run keeps a named-revision assignment across later deploys, so a
@@ -353,7 +360,7 @@ require_no_ongoing_build() {
 	# builds unless told otherwise, so --limit=unlimited pages through all of
 	# them, in the global region where `gcloud builds submit` without --region
 	# sends them. The keycast match runs here, on the full list.
-	count=$(run_gcloud builds list '--filter=status:(PENDING QUEUED WORKING)' --limit=unlimited --format=json 2>/dev/null |
+	count=$(run_gcloud builds list '--filter=status:(PENDING QUEUED WORKING)' --limit=unlimited --region=global --format=json 2>/dev/null |
 		jq --arg prefix "$IMAGE_REPOSITORY:" \
 			'[.[]? | select(any(.images[]?; startswith($prefix)))] | length') || count=""
 	[[ "$count" =~ ^[0-9]+$ ]] || die "Could not list running Cloud Build builds. Nothing was changed."
@@ -385,6 +392,7 @@ require_no_running_migration() {
 inspect_before_change() {
 	note "::group::Inspect the serving revision"
 	read_service
+	routes_before=$(service_routes)
 	read_revision "$serving_revision"
 	previous_revision=$serving_revision
 	previous_commit=$revision_commit
@@ -428,6 +436,20 @@ smoke_test() {
 		stop "failed. The new revision is serving, but \`GET $path\` did not succeed. Nothing was rolled back." \
 			"Smoke test failed: GET $path did not succeed. The new revision is serving. Nothing was rolled back."
 	done
+}
+
+# The routes in effect, normalized.
+service_routes() {
+	jq -c "$ROUTES_DEF"' .status.traffic | routes' <<<"$service_json"
+}
+
+# Fails unless the routes in effect are still those read before the change:
+# zero-percent tags keep their revisions, and all traffic follows the latest.
+require_routes_kept() {
+	if [[ $(service_routes) != "$routes_before" ]]; then
+		stop "failed. The traffic routes changed during the run." \
+			"The traffic routes changed during the run, for example a tag was lost or moved. Check the service's traffic."
+	fi
 }
 
 # Health checks, then a last read: the checks only describe this run's
@@ -507,7 +529,7 @@ wait_for_build() {
 release() {
 	local service_json serving_revision service_generation service_ready service_url
 	local revision_image revision_reference revision_digest revision_commit
-	local previous_revision previous_commit source_dir build_output build_id build_ids
+	local previous_revision previous_commit source_dir build_output build_id build_ids routes_before
 	local revisions_before new_revisions expected_image vetted_resource_version
 
 	validate
@@ -568,6 +590,7 @@ release() {
 
 	note "::group::Confirm the serving revision"
 	read_service
+	require_routes_kept
 	if [[ "$service_ready" != True || $(jq -r '.status.latestCreatedRevisionName // ""' <<<"$service_json") != "$serving_revision" ]]; then
 		stop "failed. The build succeeded, but the service's last rollout did not." \
 			"The build succeeded, but the service's last rollout did not. Migrations were applied. Check which revision is serving."
@@ -631,7 +654,7 @@ find_rollback_image() {
 rollback() {
 	local service_json serving_revision service_generation service_ready service_url
 	local revision_image revision_reference revision_digest revision_commit
-	local previous_revision previous_commit found target_reference target_digest target_image
+	local previous_revision previous_commit found target_reference target_digest target_image routes_before
 	local workdir code replaced_generation observed ready
 	local timeout=${ROLLOUT_TIMEOUT_SECONDS:-900}
 	local delay=${ROLLOUT_POLL_SECONDS:-5}
@@ -713,6 +736,7 @@ rollback() {
 		sleep "$delay"
 	done
 	read_service
+	require_routes_kept
 	[[ $(jq -r '.metadata.generation' <<<"$service_json") == "$replaced_generation" ]] ||
 		stop "failed. Something else changed the service after this run updated it." \
 			"Something else changed the service after this run updated it. Check which revision is serving."

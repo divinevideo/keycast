@@ -22,7 +22,8 @@
 #   FAKE_ROLLOUT_DURING_JOB_DESCRIBE   1: ... while the migration job is first read
 #   FAKE_ROLLOUT_DURING_DRY_RUN        1: ... right after the dry run renders
 #   FAKE_MOVE_SERVICE_DURING_MIGRATION 1: ... while the migration execution is read
-#   FAKE_DRY_RUN                       no-rv | other-name | other-image | split
+#   FAKE_DRY_RUN                       no-rv | other-name | other-image | split |
+#                                      drop-tag | retarget-tag
 #   FAKE_EXECUTION_APPEARS             1: an unfinished execution appears once
 #                                      the build starts reading executions
 set -euo pipefail
@@ -119,6 +120,8 @@ case "$1 $2" in
 		statuses=${statuses:-'["PENDING","QUEUED","WORKING"]'}
 	fi
 	[[ -n "$statuses" ]] || unexpected "$@"
+	# Builds are listed in the global region, where releases submit them.
+	[[ "$(flag --region "$@" || echo global)" == global ]] || unexpected "$@"
 	limit=$(flag --limit "$@" || echo 50)
 	jq --argjson statuses "$statuses" --arg limit "$limit" '[.[] | select(.status as $s | $statuses | index($s))]
 		| if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/ongoing.json"
@@ -208,6 +211,8 @@ case "$1 $2" in
 		| if $mode == "no-rv" then del(.metadata.resourceVersion)
 			elif $mode == "other-name" then .metadata.name = "other"
 			elif $mode == "other-image" then .spec.template.spec.containers[0].image = "elsewhere.example/keycast:x"
+			elif $mode == "drop-tag" then .spec.traffic |= map(select(.tag | not))
+			elif $mode == "retarget-tag" then .spec.traffic |= map(if .tag then .revisionName = "keycast-00002-rev" else . end)
 			elif $mode == "split" then .spec.traffic = [{percent: 90, latestRevision: true}, {percent: 10, revisionName: "x"}]
 			else . end' "$state/service.json"
 	if [[ "${FAKE_ROLLOUT_DURING_DRY_RUN:-}" == 1 ]] && once dry-run; then

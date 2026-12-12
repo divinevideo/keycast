@@ -119,8 +119,27 @@ migration_job() {
 		spec: {template: {metadata: {annotations: {"run.googleapis.com/cloudsql-instances": "p:r:i"}},
 			spec: {template: {spec: {containers: [{image: $image, command: ["/app/keycast"], args: ["--migrate"],
 				env: [{name: "DATABASE_URL", valueFrom: {secretKeyRef: {name: "SECRET-NAME-PRIVATE", key: "latest"}}}]}]}}}}},
-		status: {latestCreatedExecution: {name: "keycast-migrate-old"}}
+		status: {observedGeneration: 3, conditions: [{type: "Ready", status: "True"}],
+			latestCreatedExecution: {name: "keycast-migrate-old"}}
 	}'
+}
+
+# with_tag [TARGET]: the service gets a settled zero-percent tagged route
+# ("canary") to keycast-00001-rev, or to the latest revision with TARGET=latest,
+# with percent left out as Cloud Run does for zero.
+with_tag() {
+	jq --arg target "${1-keycast-00001-rev}" '
+		(if $target == "latest" then {tag: "canary", latestRevision: true} else {tag: "canary", revisionName: $target} end) as $route
+		| .spec.traffic += [$route]
+		| .status.traffic += [$route + (if $target == "latest" then {revisionName: .status.latestReadyRevisionName} else {} end)
+			+ {url: "https://canary---keycast.example.test"}]' "$state/service.json" >"$state/s.tmp"
+	mv "$state/s.tmp" "$state/service.json"
+	cp "$state/service.json" "$state/service-before.json"
+}
+
+# Traffic as Cloud Run reports it, normalized: [percent, tag, latest, revision].
+routes() {
+	jq -c '[.status.traffic[] | [(.percent // 0), (.tag // ""), (.latestRevision // false), .revisionName]] | sort' "$1"
 }
 
 # The migration guard the release helper writes into keycast-migrate.
@@ -206,6 +225,7 @@ run_event() {
 		GITHUB_EVENT_PATH="$state/event.json" GITHUB_EVENT_NAME="$event_name" \
 		GITHUB_SHA="$trusted_sha" TRUSTED_DIR="$state/trusted" SOURCE_DIR="$state/source" \
 		BUILD_TIMEOUT_SECONDS=0 BUILD_POLL_SECONDS=0 MIGRATION_TIMEOUT_SECONDS=0 MIGRATION_POLL_SECONDS=0 \
+		JOB_TIMEOUT_SECONDS=0 JOB_POLL_SECONDS=0 \
 		SMOKE_ATTEMPTS=2 SMOKE_DELAY_SECONDS=0 ROLLOUT_TIMEOUT_SECONDS=0 ROLLOUT_POLL_SECONDS=0 \
 		GCP_WIF_PROVIDER_CLOUDRUN_PROD=projects/1/locations/global/workloadIdentityPools/p/providers/p \
 		GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD=deployer@example-project.iam.gserviceaccount.com \
@@ -392,9 +412,17 @@ expect_step() {
 }
 
 expect_no_migration() {
-	[[ ! -e "$state/job-put-body.json" ]] || fail "the migration job was written"
-	[[ -z $(find "$state/executions" -name 'keycast-migrate-*.json' ! -name '*-other.json') ]] ||
-		fail "a migration execution was started"
+	[[ ! -e "$state/job-put-body.json" ]] || fail "a migration was launched"
+	[[ ! -e "$state/executions/keycast-migrate-$build_id.json" ]] || fail "a migration execution was started"
+	[[ ! -s "$state/migrations.log" ]] || fail "keycast --migrate ran"
+}
+
+# The guard was installed without starting anything.
+expect_guard_only() {
+	[[ -e "$state/job-activate-body.json" ]] || fail "the guard was not installed"
+	[[ $(jq -c '.spec | [has("runExecutionToken"), has("startExecutionToken")]' "$state/job-activate-body.json") == '[false,false]' ]] ||
+		fail "the guard write carried an execution token"
+	expect_no_migration
 }
 
 expect_service_not_replaced() {
@@ -423,13 +451,21 @@ new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")"
 expect_success
 image=$(release_image "$c2")
-expect_call "builds submit --config=cloudbuild.yaml --project=openvine-co --substitutions=COMMIT_SHA=$c2,_SERVICE_RESOURCE_VERSION=rv-7 --async --format=value(id)"
+expect_call "builds submit --config=cloudbuild.yaml --project=openvine-co --region=global --substitutions=COMMIT_SHA=$c2,_SERVICE_RESOURCE_VERSION=rv-7 --async --format=value(id)"
 expect_call "builds describe $build_id"
 [[ $(cat "$state/submit-dir") == "$state/source" ]] || fail "the build was not submitted from the source checkout"
 grep -Fq "Cloud Build context is clean" "$output" || fail "the clean-source preflight did not run"
 # keycast-migrate: pinned to the digest with the unique tag kept, by a
 # conditional write that starts one execution named by the build.
-[[ $(jq -r '.metadata.resourceVersion' "$state/job-put-body.json") == job-rv-1 ]] || fail "the job write was not conditional"
+# First a write that only installs the guard, conditional on the job as read,
+# then the launch, conditional on the job as that write left it.
+[[ $(jq -r '.metadata.resourceVersion' "$state/job-activate-body.json") == job-rv-1 ]] || fail "the guard write was not conditional"
+[[ $(jq -c '.spec | [has("runExecutionToken"), has("startExecutionToken")]' "$state/job-activate-body.json") == '[false,false]' ]] ||
+	fail "the guard write carried an execution token"
+[[ $(jq -r '.metadata.resourceVersion' "$state/job-put-body.json") == job-rv-4 ]] || fail "the launch was not conditional on the guarded job"
+[[ $(jq -cS '.spec.template' "$state/job-activate-body.json") == "$(jq -cS '.spec.template' "$state/job-put-body.json")" ]] ||
+	fail "the launched template is not the one whose guard was confirmed"
+expect_call "builds list --filter=status:(PENDING QUEUED WORKING) --limit=unlimited --region=global"
 [[ $(jq -r '.spec.runExecutionToken' "$state/job-put-body.json") == "$build_id" ]] || fail "the job write did not start an execution"
 [[ $(jq -r '.spec.template.spec.template.spec.containers[0].image' "$state/job.json") == "$image" ]] ||
 	fail "the migration job is not pinned to this build's digest"
@@ -455,7 +491,7 @@ if grep -Eq -- "--(no-)?allow-unauthenticated" "$state/dry-run-args"; then
 	fail "the deploy flags still change IAM"
 fi
 reject_call "run jobs execute"
-[[ $(wc -l <"$state/curl-auth.log") == 2 ]] || fail "expected two authorized writes"
+[[ $(wc -l <"$state/curl-auth.log") == 3 ]] || fail "expected three authorized writes: guard, launch, service"
 grep -Fxq "https://keycast.example.test/health" "$state/curl.log" || fail "/health was not checked"
 grep -Fxq "https://keycast.example.test/healthz/ready" "$state/curl.log" || fail "/healthz/ready was not checked"
 grep -Fq "keycast-put-8" "$state/summary" || fail "summary does not name the new revision"
@@ -725,7 +761,7 @@ done <<'CASES'
 release stops when the rendered service has no resource version|no-rv|The rendered service has no usable resource version
 release stops when the rendered service is another service|other-name|The rendered service is not keycast
 release stops when the rendered service runs another image|other-image|does not run this build's image digest alone
-release stops when the rendered service splits traffic|split|does not send all traffic to the latest revision
+release stops when the rendered service splits traffic|split|would change the service's traffic
 CASES
 
 case_name="release fails when the deployed revision runs another digest"
@@ -1063,6 +1099,7 @@ manual_deploy() {
 	status=0
 	(cd "$state/source" && env -i PATH="$fixtures:$PATH" HOME="$tmp/home" FAKE_STATE="$state" \
 		MIGRATION_TIMEOUT_SECONDS=0 MIGRATION_POLL_SECONDS=0 ROLLOUT_TIMEOUT_SECONDS=0 ROLLOUT_POLL_SECONDS=0 \
+		JOB_TIMEOUT_SECONDS=0 JOB_POLL_SECONDS=0 \
 		"${settings[@]}" bun run deploy "$@") >"$output" 2>&1 || status=$?
 }
 
@@ -1070,7 +1107,7 @@ case_name="manual bun run deploy migrates and deploys over the live resource ver
 new_state "$c1" "$c2"
 manual_deploy
 expect_success
-expect_call "builds submit --config=cloudbuild.yaml --project=openvine-co --substitutions=COMMIT_SHA=$c2,_SERVICE_RESOURCE_VERSION=rv-7"
+expect_call "builds submit --config=cloudbuild.yaml --project=openvine-co --region=global --substitutions=COMMIT_SHA=$c2,_SERVICE_RESOURCE_VERSION=rv-7"
 reject_call "--async"
 [[ $(jq -r '.spec.template.spec.template.spec.containers[0].image' "$state/job.json") == "$(release_image "$c2")" ]] ||
 	fail "the migration job is not pinned to this build's digest"
@@ -1154,6 +1191,216 @@ status=0
 	-- --allow-unauthenticated) >"$output" 2>&1 || status=$?
 expect_failure "passes a deploy flag this helper owns"
 reject_call "artifacts"
+
+# ------------------------------------------------------ tags and cutover
+
+case_name="release keeps a settled zero-percent tag on its revision"
+new_state "$c1" "$c2"
+with_tag
+run release "$(forward "$c2" "$c1")"
+expect_success
+[[ $(routes "$state/service.json") == '[[0,"canary",false,"keycast-00001-rev"],[100,"",true,"keycast-put-8"]]' ]] ||
+	fail "traffic after the release: $(routes "$state/service.json")"
+[[ $(jq -c '[.spec.traffic[] | select(.tag)]' "$state/put-body.json") == '[{"tag":"canary","revisionName":"keycast-00001-rev"}]' ]] ||
+	fail "the service write did not carry the tag as it was"
+
+case_name="manual bun run deploy keeps a settled zero-percent tag"
+new_state "$c1" "$c2"
+with_tag
+manual_deploy
+expect_success
+[[ $(routes "$state/service.json") == '[[0,"canary",false,"keycast-00001-rev"],[100,"",true,"keycast-put-8"]]' ]] ||
+	fail "traffic after the release: $(routes "$state/service.json")"
+
+case_name="rollback keeps a settled zero-percent tag"
+new_state "$c2" "$c2"
+with_tag
+run rollback "$(rollback_request "$c1" "$c2")"
+expect_success
+[[ $(routes "$state/service.json") == '[[0,"canary",false,"keycast-00001-rev"],[100,"",true,"keycast-put-8"]]' ]] ||
+	fail "traffic after the rollback: $(routes "$state/service.json")"
+
+case_name="rollback refuses a tag that follows the latest revision"
+new_state "$c2" "$c2"
+with_tag latest
+run rollback "$(rollback_request "$c1" "$c2")"
+expect_failure "A tag follows the latest revision"
+expect_untouched
+
+case_name="rollback fails when a tag is lost"
+new_state "$c2" "$c2"
+with_tag
+run rollback "$(rollback_request "$c1" "$c2")" FAKE_TAGS_LOST=1
+expect_failure "requested traffic does not match the traffic in effect"
+
+while IFS='|' read -r case_name setup message; do
+	new_state "$c1" "$c2"
+	case "$setup" in
+	latest-tag) with_tag latest ;;
+	tagged-serving) jq '.spec.traffic[0].tag = "live" | .status.traffic[0].tag = "live"' "$state/service.json" >"$state/s.tmp" &&
+		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
+	pending-tag) with_tag && jq '.status.traffic |= map(select(.tag | not))' "$state/service.json" >"$state/s.tmp" &&
+		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
+	empty-target) with_tag "" ;;
+	untagged-zero) jq '.spec.traffic += [{revisionName: "keycast-00001-rev", percent: 0}]
+		| .status.traffic += [{revisionName: "keycast-00001-rev", percent: 0}]' "$state/service.json" >"$state/s.tmp" &&
+		mv "$state/s.tmp" "$state/service.json" && cp "$state/service.json" "$state/service-before.json" ;;
+	esac
+	manual_deploy
+	expect_failure "$message"
+	reject_call "builds submit"
+	expect_untouched
+done <<'CASES'
+manual bun run deploy refuses a tag that follows the latest revision|latest-tag|A tag follows the latest revision
+manual bun run deploy refuses a tag on the serving route|tagged-serving|The route serving traffic carries a tag
+manual bun run deploy refuses a pending tag change|pending-tag|requested traffic does not match the traffic in effect
+manual bun run deploy refuses an untagged zero-percent route|untagged-zero|A zero-percent route has no tag
+manual bun run deploy refuses a tag without a revision|empty-target|A traffic route names no revision
+CASES
+
+while IFS='|' read -r case_name mode; do
+	new_state "$c1" "$c2"
+	with_tag
+	run release "$(forward "$c2" "$c1")" FAKE_DRY_RUN="$mode"
+	expect_failure "at step $plan_step"
+	expect_step "$plan_step" "The rendered service would change the service's traffic"
+	expect_no_migration
+	expect_service_not_replaced
+done <<'CASES'
+release stops when the dry run drops a tag|drop-tag
+release stops when the dry run moves a tag|retarget-tag
+CASES
+
+case_name="release fails when the deployed service lost a tag"
+new_state "$c1" "$c2"
+with_tag
+run release "$(forward "$c2" "$c1")" FAKE_TAGS_LOST=1
+expect_failure "at step $deploy_step"
+expect_step "$deploy_step" "The traffic after the rollout is not the planned traffic"
+
+case_name="manual bun run deploy refuses while an older keycast build is active"
+new_state "$c1" "$c2"
+jq -n '[{id: "legacy-build", status: "WORKING", images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' >"$state/ongoing.json"
+manual_deploy
+expect_failure "Another keycast build is pending, queued or working"
+reject_call "builds submit"
+expect_untouched
+
+case_name="manual bun run deploy sees a keycast build awaiting approval behind 50 other builds"
+new_state "$c1" "$c2"
+jq -n '[range(0; 50) | {id: "other-\(.)", status: "WORKING", images: ["us-central1-docker.pkg.dev/openvine-co/docker/other:\(.)"]}]
+	+ [{id: "legacy-build", status: "PENDING", images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' >"$state/ongoing.json"
+manual_deploy
+expect_failure "Another keycast build is pending, queued or working"
+expect_call "builds list --filter=status:(PENDING QUEUED WORKING) --limit=unlimited --region=global --format=json --project=openvine-co --quiet"
+reject_call "builds submit"
+
+case_name="manual bun run deploy counts a keycast build without an ID"
+new_state "$c1" "$c2"
+jq -n '[{status: "QUEUED", images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' >"$state/ongoing.json"
+manual_deploy
+expect_failure "Another keycast build is pending, queued or working"
+reject_call "builds submit"
+
+case_name="manual bun run deploy fails closed when builds cannot be listed"
+new_state "$c1" "$c2"
+echo 'not json' >"$state/ongoing.json"
+manual_deploy
+expect_failure "Could not read Cloud Build builds"
+reject_call "builds submit"
+
+case_name="the build ignores itself behind 50 other builds"
+new_state "$c1" "$c2"
+jq -n '[range(0; 50) | {id: "other-\(.)", status: "WORKING", images: ["us-central1-docker.pkg.dev/openvine-co/docker/other:\(.)"]}]' >"$state/ongoing.json"
+run release "$(forward "$c2" "$c1")"
+expect_success
+
+case_name="release stops before touching the job when an older build is queued after the plan"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_LEGACY_BUILD_BEFORE_MIGRATE=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "Another keycast build is pending, queued or working"
+[[ ! -e "$state/job-activate-body.json" ]] || fail "the guard was installed while an older build was queued"
+expect_no_migration
+expect_service_not_replaced
+
+case_name="release stops after installing the guard when an older build is queued"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_LEGACY_BUILD_DURING_ACTIVATION=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "Another keycast build is pending, queued or working"
+expect_guard_only
+[[ $(jq -r '.spec.template.spec.template.spec.containers[0].args[3]' "$state/job.json") == "keycast-migrate-$build_id" ]] ||
+	fail "the guard was not left in place"
+expect_service_not_replaced
+
+case_name="an older build that runs the job after the guard is installed cannot migrate, and the release stops"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_LEGACY_EXECUTE_AFTER_ACTIVATION=1
+expect_failure "at step $migrate_step (run-migrations)"
+[[ $(cat "$state/legacy-execute.status") == 1 ]] || fail "the older build's execution did not fail"
+expect_guard_only
+expect_service_not_replaced
+
+case_name="release stops after installing the guard when an execution starts"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_EXECUTION_DURING_ACTIVATION=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "An execution of the migration job has not finished"
+expect_guard_only
+
+case_name="release stops when the job changes after the guard is installed"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_MOVE_JOB_AFTER_ACTIVATION=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "The migration job changed after the guard was installed. No migrations ran."
+expect_guard_only
+
+while IFS='|' read -r case_name mode message; do
+	new_state "$c1" "$c2"
+	run release "$(forward "$c2" "$c1")" FAKE_JOB_AFTER_ACTIVATION="$mode"
+	expect_failure "at step $migrate_step (run-migrations)"
+	expect_step "$migrate_step" "$message"
+	expect_guard_only
+	expect_service_not_replaced
+done <<'CASES'
+release stops when the guarded job reads back without a resource version|no-rv|The migration job has no usable resource version
+release stops when the guarded job reads back with a breakglass annotation|breakglass|Binary Authorization breakglass
+CASES
+
+case_name="release stops when the guard write is not confirmed"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_JOB_NOT_READY=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "Cloud Run did not confirm the guarded migration job"
+expect_guard_only
+
+case_name="release reports an ambiguous guard write and starts nothing"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_JOB_ACTIVATE_STATUS=lost
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "The guard write got no clear answer"
+expect_guard_only
+
+case_name="release does not start anything when the guard write is refused"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_JOB_ACTIVATE_STATUS=403
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "refused (HTTP status 403). No migrations ran."
+expect_guard_only
+
+case_name="release retries over a job an aborted release left guarded"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_LEGACY_BUILD_DURING_ACTIVATION=1
+expect_failure "at step $migrate_step"
+# The older build finishes; the release is retried as a new build.
+jq 'map(.status = "SUCCESS")' "$state/ongoing.json" >"$state/o.tmp" && mv "$state/o.tmp" "$state/ongoing.json"
+rm -f "$state/job-activate-body.json"
+rm -rf "$state/source/.keycast-release"
+run release "$(forward "$c2" "$c1")" FAKE_BUILD_ID=33333333-3333-4333-8333-333333333333
+expect_success
+[[ $(cat "$state/migrations.log") == "keycast-migrate-33333333-3333-4333-8333-333333333333 --migrate" ]] ||
+	fail "the retry did not migrate once in its own execution"
 
 # ---------------------------------------------------------------- workflow
 

@@ -16,9 +16,20 @@
 #   FAKE_ROLLOUT_FAILS    1: the new service revision does not become ready
 #   FAKE_REPLACE_STATUS   lost: the service write applies but no answer comes back
 #   FAKE_MOVE_SERVICE_BEFORE_PUT  file the service becomes just before the write
-#   FAKE_JOB_PUT_STATUS   lost: the job write applies but no answer comes back;
-#                         a status code: the write is refused with it
-#   FAKE_MOVE_JOB_BEFORE_PUT  1: the job changes just before the write
+#   FAKE_JOB_PUT_STATUS   for the launching job write: lost: it applies but no
+#                         answer comes back; a status code: it is refused with it
+#   FAKE_JOB_ACTIVATE_STATUS  the same, for the write that only installs the guard
+#   FAKE_MOVE_JOB_BEFORE_PUT  1: the job changes just before the first write
+#   FAKE_JOB_NOT_READY    1: Cloud Run never reports the job update as observed
+#   FAKE_LEGACY_BUILD_DURING_ACTIVATION  1: an older pipeline's build is queued
+#                         right after the guard is installed
+#   FAKE_EXECUTION_DURING_ACTIVATION     1: an unfinished execution appears then
+#   FAKE_LEGACY_EXECUTE_AFTER_ACTIVATION 1: an older build is queued and runs
+#                         `gcloud run jobs execute keycast-migrate --wait` then
+#   FAKE_MOVE_JOB_AFTER_ACTIVATION       1: the job changes again then
+#   FAKE_JOB_AFTER_ACTIVATION  no-rv | breakglass: the job then reads back
+#                         without a resource version, or with breakglass
+#   FAKE_TAGS_LOST        1: tagged routes vanish from the deployed service
 #   FAKE_EXECUTION        run (default: the container runs) | failed | pending
 #   FAKE_EXECUTION_IMAGE  image the started execution reports it ran
 #   FAKE_EXECUTION_TAMPER 1: the execution runs and reports a no-op command
@@ -92,30 +103,77 @@ start_execution() {
 	}' "$job" >"$state/executions/$name.json"
 }
 
+# legacy_build: a build from an older pipeline is now queued.
+legacy_build() {
+	jq '. + [{id: "legacy-build", status: "QUEUED",
+		images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' "$state/ongoing.json" >"$state/ongoing.tmp"
+	mv "$state/ongoing.tmp" "$state/ongoing.json"
+}
+
+# A job PUT with spec.runExecutionToken launches; one without only updates
+# the job. Their bodies are kept as job-put-body.json and
+# job-activate-body.json. After an update Cloud Run reports the new
+# generation as observed and Ready, unless FAKE_JOB_NOT_READY.
 put_job() {
-	local token
+	local token kind status
 
 	if [[ "${FAKE_MOVE_JOB_BEFORE_PUT:-}" == 1 ]]; then
 		jq '.metadata.resourceVersion = "job-rv-moved"' "$state/job.json" >"$state/job.tmp"
 		mv "$state/job.tmp" "$state/job.json"
 	fi
-	cp "$body" "$state/job-put-body.json"
-	case "${FAKE_JOB_PUT_STATUS:-}" in
-	[0-9][0-9][0-9]) reject "$FAKE_JOB_PUT_STATUS" ;;
+	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
+	if [[ -n "$token" ]]; then
+		kind=launch status=${FAKE_JOB_PUT_STATUS:-}
+		cp "$body" "$state/job-put-body.json"
+	else
+		kind=activate status=${FAKE_JOB_ACTIVATE_STATUS:-}
+		cp "$body" "$state/job-activate-body.json"
+	fi
+	case "$status" in
+	[0-9][0-9][0-9]) reject "$status" ;;
 	esac
 	if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/job.json") ]]; then
 		reject 409
 	fi
 
-	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
-	jq --slurpfile body "$body" '.spec = $body[0].spec | .metadata.generation += 1 | .metadata.resourceVersion = "job-rv-after"' \
+	jq --slurpfile body "$body" --arg ready "$([[ "${FAKE_JOB_NOT_READY:-}" == 1 ]] && echo 0 || echo 1)" '
+		.spec = $body[0].spec | .metadata.generation += 1
+		| .metadata.resourceVersion = "job-rv-\(.metadata.generation)"
+		| if $ready == "1" then .status.observedGeneration = .metadata.generation
+			| .status.conditions = [{type: "Ready", status: "True"}] else . end' \
 		"$state/job.json" >"$state/job.tmp"
 	mv "$state/job.tmp" "$state/job.json"
-	if [[ -n "$token" ]]; then
+	if [[ "$kind" == launch ]]; then
 		start_execution "keycast-migrate-$token"
 	fi
 	cp "$state/job.json" "$output"
-	if [[ "${FAKE_JOB_PUT_STATUS:-}" == lost ]]; then
+
+	if [[ "$kind" == activate ]]; then
+		# Things that happen once the guard is in place.
+		if [[ "${FAKE_LEGACY_BUILD_DURING_ACTIVATION:-}" == 1 ]]; then
+			legacy_build
+		fi
+		if [[ "${FAKE_EXECUTION_DURING_ACTIVATION:-}" == 1 ]]; then
+			jq -n '{metadata: {name: "keycast-migrate-manual"}, status: {}}' >"$state/executions/keycast-migrate-manual.json"
+		fi
+		if [[ "${FAKE_LEGACY_EXECUTE_AFTER_ACTIVATION:-}" == 1 ]]; then
+			legacy_build
+			gcloud run jobs execute keycast-migrate --region=us-central1 --project=openvine-co --wait \
+				>"$state/legacy-execute.log" 2>&1 && echo 0 >"$state/legacy-execute.status" ||
+				echo 1 >"$state/legacy-execute.status"
+		fi
+		case "${FAKE_JOB_AFTER_ACTIVATION:-}" in
+		no-rv) jq 'del(.metadata.resourceVersion)' "$state/job.json" >"$state/job.tmp" && mv "$state/job.tmp" "$state/job.json" ;;
+		breakglass) jq '.spec.template.metadata.annotations["run.googleapis.com/binary-authorization-breakglass"] = "x"' \
+			"$state/job.json" >"$state/job.tmp" && mv "$state/job.tmp" "$state/job.json" ;;
+		esac
+		if [[ "${FAKE_MOVE_JOB_AFTER_ACTIVATION:-}" == 1 ]]; then
+			jq '.metadata.resourceVersion = "job-rv-moved" | .metadata.generation += 1
+				| .status.observedGeneration = .metadata.generation' "$state/job.json" >"$state/job.tmp"
+			mv "$state/job.tmp" "$state/job.json"
+		fi
+	fi
+	if [[ "$status" == lost ]]; then
 		printf '000'
 		exit 28
 	fi
@@ -144,7 +202,7 @@ put_service() {
 		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
 			conditions: [{type: "Ready", status: "True"}]}
 	}' >"$state/revisions/$revision.json"
-	jq --slurpfile body "$body" --arg revision "$revision" --arg fails "${FAKE_ROLLOUT_FAILS:-}" '
+	jq --slurpfile body "$body" --arg revision "$revision" --arg fails "${FAKE_ROLLOUT_FAILS:-}" --arg lose_tags "${FAKE_TAGS_LOST:-}" '
 		.metadata.generation += 1
 		| .metadata.resourceVersion = "after-replace"
 		| .spec = $body[0].spec
@@ -154,7 +212,8 @@ put_service() {
 			.status.conditions = [{type: "Ready", status: "False"}]
 		else
 			.status.latestReadyRevisionName = $revision
-			| .status.traffic = [$body[0].spec.traffic[] | if .latestRevision then . + {revisionName: $revision} else . end]
+			| .status.traffic = [$body[0].spec.traffic[] | if .latestRevision then . + {revisionName: $revision} else . end
+				| if $lose_tags == "1" and .tag then empty else . end]
 		end
 	' "$state/service.json" >"$state/service.tmp"
 	mv "$state/service.tmp" "$state/service.json"

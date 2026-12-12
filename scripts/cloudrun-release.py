@@ -243,6 +243,48 @@ def sets_execution_name(container):
     return any(isinstance(e, dict) and e.get("name") == "CLOUD_RUN_EXECUTION" for e in container.get("env") or [])
 
 
+def routes(traffic):
+    """Traffic routes as comparable lists [percent, tag, latest, revision].
+    A route that follows the latest revision has no fixed revision, whatever
+    revisionName Cloud Run reports for it. Cloud Run leaves out zero percent."""
+    if not isinstance(traffic, list) or not all(isinstance(t, dict) for t in traffic):
+        return None
+    return sorted(
+        [
+            t.get("percent") or 0,
+            t.get("tag") or "",
+            t.get("latestRevision") is True,
+            None if t.get("latestRevision") is True else t.get("revisionName"),
+        ]
+        for t in traffic
+    )
+
+
+def check_routes(found):
+    """Fails unless all traffic goes, untagged, to the latest revision, and
+    every other route is a zero-percent tag on a named revision. Those keep
+    their target across a release; a tag following the latest revision would
+    move to the new one."""
+    if found is None:
+        raise Stop("Could not read the service's traffic.")
+    serving = [r for r in found if r[0] > 0]
+    if len(serving) != 1 or serving[0][0] != 100 or not serving[0][2]:
+        raise Stop(PINNED_TRAFFIC_MESSAGE)
+    if serving[0][1]:
+        raise Stop("The route serving traffic carries a tag, which would move to the new revision. Remove it by hand.")
+    tags = [r[1] for r in found if r[0] == 0]
+    if "" in tags:
+        raise Stop("A zero-percent route has no tag. Remove it by hand.")
+    if len(set(tags)) != len(tags):
+        raise Stop("A traffic tag is used twice.")
+    if any(not r[2] and not (isinstance(r[3], str) and r[3]) for r in found):
+        raise Stop("A traffic route names no revision.")
+    if any(r[2] for r in found if r[0] == 0):
+        raise Stop(
+            "A tag follows the latest revision, so a release would move it to the new revision. Point it at a named revision by hand."
+        )
+
+
 def check_service(service, expected):
     """Fails unless the service is settled and still at the captured version."""
     current = check_resource_version(dig(service, "metadata", "resourceVersion"), "The service")
@@ -255,11 +297,12 @@ def check_service(service, expected):
         raise Stop("A rollout is in progress on the service. Nothing was changed by this step.")
     if BREAKGLASS in annotation_keys({"m": service.get("metadata"), "s": service.get("spec")}):
         raise Stop("The service carries a Binary Authorization breakglass annotation. Remove it by hand.")
-    traffic = dig(service, "spec", "traffic")
-    if not isinstance(traffic, list) or len(traffic) != 1 or not (
-        traffic[0].get("latestRevision") is True and traffic[0].get("percent") == 100 and not traffic[0].get("tag")
-    ):
-        raise Stop(PINNED_TRAFFIC_MESSAGE)
+    requested = routes(dig(service, "spec", "traffic"))
+    if requested != routes(dig(service, "status", "traffic")):
+        raise Stop(
+            "The service's requested traffic does not match the traffic in effect. Finish or undo the pending change. Nothing was changed by this step."
+        )
+    check_routes(requested)
 
 
 def check_job(job):
@@ -303,6 +346,34 @@ def require_no_unfinished_execution():
         raise Stop("An execution of the migration job has not finished. Wait for it or cancel it.")
 
 
+def require_no_other_build(own_build_id=None):
+    """Fails while any Cloud Build build other than own_build_id that pushes
+    to the keycast repository is pending (awaiting approval), queued or
+    working. --ongoing would leave pending builds out. Builds are listed in
+    the global region, where `bun run deploy` submits them, and in full:
+    gcloud otherwise stops at 50."""
+    builds = gcloud_json(
+        "Cloud Build builds",
+        "builds",
+        "list",
+        "--filter=status:(PENDING QUEUED WORKING)",
+        "--limit=unlimited",
+        "--region=global",
+    )
+    if not isinstance(builds, list):
+        raise Stop("Could not list Cloud Build builds.")
+    prefix = f"{REPOSITORY}:"
+    for build in builds:
+        if not isinstance(build, dict):
+            raise Stop("Could not list Cloud Build builds.")
+        images = build.get("images") or []
+        own = own_build_id is not None and build.get("id") == own_build_id
+        if not own and any(isinstance(i, str) and i.startswith(prefix) for i in images):
+            raise Stop(
+                "Another keycast build is pending, queued or working. Wait for it or cancel it, then run again. No migrations ran."
+            )
+
+
 def resolve_image(commit, build_id):
     """This build's unique tag, pinned to the digest it was pushed as."""
     tag = f"{REPOSITORY}:{commit}-{build_id}"
@@ -327,6 +398,53 @@ def read_execution(name):
         )
     except Stop:
         return None
+
+
+def guarded_for(job, image, name):
+    """True when the job runs image with the guard for name, starts nothing,
+    and Cloud Run has applied its current generation."""
+    spec = job.get("spec") or {}
+    containers = dig(spec, "template", "spec", "template", "spec", "containers")
+    generation = dig(job, "metadata", "generation")
+    return (
+        isinstance(containers, list)
+        and len(containers) == 1
+        and containers[0].get("image") == image
+        and runs_guard(containers[0], name=name)
+        and "runExecutionToken" not in spec
+        and "startExecutionToken" not in spec
+        and generation is not None
+        and dig(job, "status", "observedGeneration") == generation
+        and condition(job, "Ready") == "True"
+    )
+
+
+def job_body(job, image, name):
+    """The job as read, pinned to image with the guard for name, and with no
+    execution token, so writing it starts nothing. Env, secrets, service
+    account, Cloud SQL and network stay as read."""
+    body = without_output_only(job)
+    spec = body.setdefault("spec", {})
+    spec.pop("runExecutionToken", None)
+    spec.pop("startExecutionToken", None)
+    container = spec["template"]["spec"]["template"]["spec"]["containers"][0]
+    container["image"] = image
+    container["command"], container["args"] = guard_command(name)
+    return body
+
+
+def wait_for_job(generation, image, name):
+    """Waits until Cloud Run reports the guarded job at generation as applied."""
+    deadline = time.monotonic() + seconds("JOB_TIMEOUT_SECONDS", 120)
+    while True:
+        job = read_job()
+        if dig(job, "metadata", "generation") != generation:
+            raise Stop("The migration job changed after the guard was installed. No migrations ran.")
+        if guarded_for(job, image, name):
+            return job
+        if time.monotonic() >= deadline:
+            raise Stop("Cloud Run did not confirm the guarded migration job in time. No migrations ran.")
+        time.sleep(seconds("JOB_POLL_SECONDS", 2))
 
 
 def check_execution(execution, name, image):
@@ -416,9 +534,9 @@ def without_output_only(resource):
 # -------------------------------------------------------------------- plan
 
 
-def check_desired(service, image, expected):
+def check_desired(service, image, expected, traffic):
     """Fails unless service is keycast, running image alone, at the captured
-    resource version, with all traffic on the latest revision."""
+    resource version, with exactly the given (vetted) traffic routes."""
     if service.get("apiVersion") != "serving.knative.dev/v1" or service.get("kind") != "Service":
         raise Stop("The rendered service is not a Cloud Run service.")
     if dig(service, "metadata", "name") != SERVICE:
@@ -436,11 +554,9 @@ def check_desired(service, image, expected):
         raise Stop("The rendered service does not run this build's image digest alone.")
     if BREAKGLASS in annotation_keys({"m": service.get("metadata"), "s": service.get("spec")}):
         raise Stop("The rendered service carries a Binary Authorization breakglass annotation.")
-    traffic = dig(service, "spec", "traffic")
-    if not isinstance(traffic, list) or len(traffic) != 1 or not (
-        traffic[0].get("latestRevision") is True and traffic[0].get("percent") == 100 and not traffic[0].get("tag")
-    ):
-        raise Stop("The rendered service does not send all traffic to the latest revision.")
+    if routes(dig(service, "spec", "traffic")) != traffic:
+        raise Stop("The rendered service would change the service's traffic.")
+    check_routes(traffic)
 
 
 def plan(argv):
@@ -453,7 +569,9 @@ def plan(argv):
 
     image, digest = resolve_image(arguments["commit"], arguments["build-id"])
     note(f"Image: {image}")
-    check_service(read_service(), expected)
+    live = read_service()
+    check_service(live, expected)
+    traffic = routes(dig(live, "spec", "traffic"))
     try:
         rendered = json.loads(
             gcloud(
@@ -473,12 +591,13 @@ def plan(argv):
         raise Stop("gcloud could not render the service with the deploy flags.") from None
     if not isinstance(rendered, dict):
         raise Stop("gcloud could not render the service with the deploy flags.")
-    check_desired(rendered, image, expected)
+    check_desired(rendered, image, expected, traffic)
     desired = without_output_only(rendered)
     desired.get("spec", {}).get("template", {}).get("metadata", {}).pop("name", None)
 
     check_job(read_job())
     require_no_unfinished_execution()
+    require_no_other_build(arguments["build-id"])
 
     # The directory is new, so the plan can only come from this step.
     try:
@@ -494,6 +613,7 @@ def plan(argv):
                 "image": image,
                 "digest": digest,
                 "service": desired,
+                "traffic": traffic,
             },
             handle,
         )
@@ -521,7 +641,7 @@ def load_plan(argv):
     image, digest = resolve_image(arguments["commit"], arguments["build-id"])
     if planned.get("image") != image or planned.get("digest") != digest:
         raise Stop("This build's image tag no longer names the planned digest.")
-    check_desired(planned.get("service"), image, planned["resource_version"])
+    check_desired(planned.get("service"), image, planned["resource_version"], planned.get("traffic"))
     return planned
 
 
@@ -534,23 +654,50 @@ def migrate(argv):
     name = execution_name(build_id)
 
     check_service(read_service(), planned["resource_version"])
+    require_no_other_build(build_id)
+    require_no_unfinished_execution()
     job = read_job()
     check_job(job)
-    require_no_unfinished_execution()
 
-    body = without_output_only(job)
-    spec = body.setdefault("spec", {})
-    spec.pop("startExecutionToken", None)
-    # Starts exactly one execution of the job as written here.
-    spec["runExecutionToken"] = build_id
-    container = body["spec"]["template"]["spec"]["template"]["spec"]["containers"][0]
-    container["image"] = image
-    # Replaces whatever the job ran, so this execution migrates, and only it.
-    # Env, secrets, service account, Cloud SQL and network stay as read.
-    container["command"], container["args"] = guard_command(name)
+    # Phase 1: put the guard for this execution on the job, without starting
+    # anything, and wait until Cloud Run has applied it. From then on no
+    # other execution of the job, such as an older pipeline's
+    # `gcloud run jobs execute`, can migrate.
+    if not guarded_for(job, image, name):
+        body = job_body(job, image, name)
+        code, response = conditional_put(f"run.googleapis.com/v1/namespaces/{PROJECT}/jobs/{JOB}", body)
+        if code == "409":
+            raise Stop("The migration job changed after it was read. No migrations ran.")
+        if code == "unsent" or code.startswith("4"):
+            raise Stop(f"The migration job update was refused (HTTP status {code}). No migrations ran.")
+        generation = dig(response, "metadata", "generation")
+        if code != "200" or not isinstance(generation, int):
+            raise Stop(
+                f"The guard write got no clear answer (HTTP status {code}). It may have been applied. No migrations ran."
+            )
+        job = wait_for_job(generation, image, name)
+        check_job(job)
+        note("Installed the migration guard. Nothing was started.")
+
+    # Phase 2: with the guard in place, nothing that started before it may
+    # still be running, and nothing may have changed since.
+    require_no_other_build(build_id)
+    require_no_unfinished_execution()
+    check_service(read_service(), planned["resource_version"])
+    current = read_job()
+    check_job(current)
+    if dig(current, "metadata", "resourceVersion") != dig(job, "metadata", "resourceVersion") or not guarded_for(
+        current, image, name
+    ):
+        raise Stop("The migration job changed after the guard was installed. No migrations ran.")
+
+    # Phase 3: launch, conditional on the job version whose guard was
+    # confirmed. Only runExecutionToken changes.
+    body = without_output_only(current)
+    body["spec"]["runExecutionToken"] = build_id
     code, _ = conditional_put(f"run.googleapis.com/v1/namespaces/{PROJECT}/jobs/{JOB}", body)
     if code == "409":
-        raise Stop("The migration job changed after it was read. No migrations ran.")
+        raise Stop("The migration job changed after the guard was installed. No migrations ran.")
     if code == "unsent" or code.startswith("4"):
         raise Stop(f"The migration job update was refused (HTTP status {code}). No migrations ran.")
     if code != "200":
@@ -616,14 +763,11 @@ def deploy(argv):
             raise Stop("The rollout did not finish in time.")
         time.sleep(seconds("ROLLOUT_POLL_SECONDS", 5))
 
-    traffic = [t for t in dig(service, "status", "traffic", default=[]) or [] if (t.get("percent") or 0) > 0]
-    revision = dig(traffic, 0, "revisionName")
-    if (
-        len(traffic) != 1
-        or traffic[0].get("percent") != 100
-        or traffic[0].get("latestRevision") is not True
-        or revision != dig(service, "status", "latestReadyRevisionName")
-        or revision != dig(service, "status", "latestCreatedRevisionName")
+    if routes(dig(service, "status", "traffic")) != planned["traffic"]:
+        raise Stop("The traffic after the rollout is not the planned traffic.")
+    revision = next(t.get("revisionName") for t in service["status"]["traffic"] if (t.get("percent") or 0) > 0)
+    if revision != dig(service, "status", "latestReadyRevisionName") or revision != dig(
+        service, "status", "latestCreatedRevisionName"
     ):
         raise Stop("The new revision does not serve all traffic.")
     described = gcloud_json(
@@ -653,6 +797,7 @@ def submit(argv):
     check_service(service, expected)
     check_job(read_job())
     require_no_unfinished_execution()
+    require_no_other_build()
 
     commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
@@ -668,6 +813,7 @@ def submit(argv):
             "submit",
             "--config=cloudbuild.yaml",
             f"--project={PROJECT}",
+            "--region=global",
             f"--substitutions=COMMIT_SHA={commit},_SERVICE_RESOURCE_VERSION={expected}",
             *argv,
         ]

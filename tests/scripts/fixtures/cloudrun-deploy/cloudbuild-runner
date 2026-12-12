@@ -16,6 +16,9 @@
 #   FAKE_BUILD_DEPLOYS      0: the deploy step succeeds without running
 #   FAKE_BUILD_PRINTS_ID    0: no build ID is printed
 #   FAKE_RACE               1: another release deploys right after the build
+#   FAKE_LEGACY_BUILD_BEFORE_MIGRATE
+#                           1: a build from an older pipeline is queued after
+#                           the plan step and before run-migrations
 set -euo pipefail
 
 state=${FAKE_STATE:?}
@@ -28,7 +31,7 @@ for arg in "$@"; do
 	--config=*) config=${arg#--config=} ;;
 	--project=*) project=${arg#--project=} ;;
 	--substitutions=*) substitutions=${arg#--substitutions=} ;;
-	--async | --format=value\(id\)) ;;
+	--async | --format=value\(id\) | --region=global) ;;
 	*)
 		echo "fake builds submit: unexpected argument: $arg" >&2
 		exit 64
@@ -41,6 +44,10 @@ done
 }
 printf '%s\n' "$PWD" >"$state/submit-dir"
 touch "$state/build-started"
+# This build is listed as working while its steps run, as Cloud Build lists it.
+jq --arg id "$id" --arg image "us-central1-docker.pkg.dev/openvine-co/docker/keycast:self" \
+	'. + [{id: $id, status: "WORKING", images: [$image]}]' "$state/ongoing.json" >"$state/ongoing.tmp"
+mv "$state/ongoing.tmp" "$state/ongoing.json"
 
 # Built-in and user substitutions, user defaults from the config first.
 values=$(CONFIG="$config" bun -e '
@@ -84,6 +91,12 @@ for ((i = 0; i < count; i++)); do
 			mv "$state/registry.tmp" "$state/registry.json"
 		fi
 	elif [[ $(jq -r .entrypoint <<<"$step") == python3 ]]; then
+		if [[ $(jq -r .id <<<"$step") == run-migrations && "${FAKE_LEGACY_BUILD_BEFORE_MIGRATE:-}" == 1 ]]; then
+			jq '. + [{id: "legacy-build", status: "QUEUED",
+				images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' \
+				"$state/ongoing.json" >"$state/ongoing.tmp"
+			mv "$state/ongoing.tmp" "$state/ongoing.json"
+		fi
 		if [[ $(jq -r .id <<<"$step") == deploy && "${FAKE_BUILD_DEPLOYS:-1}" == 0 ]]; then
 			:
 		elif ! python3 "${args[@]}" >"$log" 2>&1; then
@@ -124,6 +137,9 @@ printf '%s\n' "${statuses[@]}" | jq -R . | jq -s --arg id "$id" --arg commit "$c
 	--argjson steps "$steps" '{id: $id, status: $status, substitutions: {COMMIT_SHA: $commit},
 		steps: [to_entries[] | {name: $steps[.key].name, status: .value}
 			+ (if $steps[.key].id then {id: $steps[.key].id} else {} end)]}' >"$state/builds/$id.json"
+jq --arg id "$id" --arg status "$build_status" 'map(if .id == $id then .status = $status else . end)' \
+	"$state/ongoing.json" >"$state/ongoing.tmp"
+mv "$state/ongoing.tmp" "$state/ongoing.json"
 if [[ "${FAKE_BUILD_PRINTS_ID:-1}" == 1 ]]; then
 	printf '%s\n' "$id"
 fi
