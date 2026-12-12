@@ -1,20 +1,30 @@
 #!/usr/bin/env bash
 # Fake gcloud for cloudrun-deploy-test.sh. State lives in $FAKE_STATE:
-#   service.json      the service, as `run services describe` prints it
-#   revisions/NAME    one JSON file per revision
-#   registry          lines of "<tag> <digest>"
-#   job-image         the migration job's current image
-#   job-generation    the migration job's generation
-#   executions/NAME   one JSON file per execution started by a job replace
-#   executions.json   what `run jobs executions list` prints
-#   calls.log         one line per invocation
-# Any command that changes the service or the job is unexpected: the script
-# must change them only through the conditional replace that the fake curl
-# implements.
+#   service.json         the service, as `run services describe` prints it
+#   revisions/NAME.json  one file per revision, as `run revisions describe` prints it
+#   builds/ID.json       one file per submitted build, as `builds describe` prints it
+#   ongoing.json         what `builds list --ongoing` prints
+#   executions.json      what `run jobs executions list` prints
+#   calls.log            one line per invocation
+#
+# `builds submit` stands in for the remote build: it records the build and,
+# when the build succeeds, plays the deploy step of cloudbuild.yaml by making a
+# new revision of `<repository>:<commit>-<build id>` the one serving.
+#
+# Fake knobs (environment):
+#   FAKE_BUILD_STATUS       final status of a submitted build (default SUCCESS)
+#   FAKE_BUILD_FAILED_STEP  index of the failing step when the build fails
+#   FAKE_BUILD_DEPLOYS      0: a successful build leaves the service as it was
+#   FAKE_BUILD_PRINTS_ID    0: `builds submit` prints no build ID
+#   FAKE_RACE               1: another release deploys right after this build
+#   FAKE_ROLLOUT_FAILS      1: the build's new revision does not become ready
+#   FAKE_UPLOAD_ALL         1: list-files-for-upload also lists ignored files
+#   FAKE_SUBMIT_FAILS       1: `builds submit` fails with no clear answer
 set -euo pipefail
 
 state=${FAKE_STATE:?}
 printf '%s\n' "$*" >>"$state/calls.log"
+repository=us-central1-docker.pkg.dev/openvine-co/docker/keycast
 
 flag() {
 	local name=$1 arg
@@ -28,41 +38,105 @@ flag() {
 	return 1
 }
 
-case "$1 $2 ${3:-}" in
-"auth print-access-token "*)
+# deploy_revision NAME IMAGE DIGEST: what `gcloud run deploy` does to the fake.
+deploy_revision() {
+	local count
+	count=$(find "$state/revisions" -name '*.json' | wc -l)
+	jq -n --arg name "$1" --arg image "$2" --arg digest "$3" --arg created "2026-12-0${count}T00:00:00Z" '{
+		metadata: {name: $name, creationTimestamp: $created},
+		spec: {containers: [{image: $image}]},
+		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
+			conditions: [{type: "Ready", status: "True"}]}
+	}' >"$state/revisions/$1.json"
+	jq --arg name "$1" --arg image "$2" '
+		.metadata.generation += 1
+		| .metadata.resourceVersion = "rv-\(.metadata.generation)"
+		| .spec.template.spec.containers[0].image = $image
+		| .status.observedGeneration = .metadata.generation
+		| .status.latestCreatedRevisionName = $name
+		| .status.latestReadyRevisionName = $name
+		| .status.traffic = [{revisionName: $name, percent: 100, latestRevision: true}]
+	' "$state/service.json" >"$state/service.tmp"
+	mv "$state/service.tmp" "$state/service.json"
+}
+
+case "$1 $2" in
+"auth print-access-token")
 	echo "fake-access-token"
 	;;
-"run services describe")
-	cat "$state/service.json"
-	;;
-"run revisions describe")
-	cat "$state/revisions/$4"
-	;;
-"artifacts docker images")
-	reference=$5
-	digest=$(awk -v tag="${reference##*:}" '$1 == tag { print $2 }' "$state/registry")
-	[[ -n "$digest" ]] || exit 1
-	printf '%s\n' "$digest"
-	;;
-"run jobs executions")
-	if [[ "$4" == describe ]]; then
-		cat "$state/executions/$5"
+"meta list-files-for-upload")
+	if [[ "${FAKE_UPLOAD_ALL:-}" == 1 ]]; then
+		find . -path ./.git -prune -o -type f -print | sed 's|^\./||'
 	else
-		cat "$state/executions.json"
+		git ls-files --cached --others --exclude-standard
 	fi
 	;;
-"run jobs describe")
-	generation=$(cat "$state/job-generation")
-	jq -n --arg image "$(cat "$state/job-image")" --argjson generation "$generation" '{
-		metadata: ({name: "keycast-migrate", generation: $generation, resourceVersion: "job-\($generation)"}
-			+ (if env.FAKE_JOB_BREAKGLASS == "1" then {annotations: {"run.googleapis.com/binary-authorization-breakglass": "reason"}} else {} end)),
-		spec: {template: {spec: {template: {spec: {containers: [{image: $image, args: ["--migrate"]}]}}}}},
-		status: {executionCount: 4}
-	}'
-	# An edit that lands between the read and the pin.
-	if [[ "${FAKE_JOB_EDITED_BEFORE_PIN:-}" == 1 && ! -e "$state/job-edited" ]]; then
-		touch "$state/job-edited"
-		echo $((generation + 1)) >"$state/job-generation"
+"builds submit")
+	if [[ "${FAKE_SUBMIT_FAILS:-}" == 1 ]]; then
+		echo "ERROR: (gcloud.builds.submit) connection reset" >&2
+		exit 1
+	fi
+	commit=$(flag --substitutions "$@")
+	commit=${commit#COMMIT_SHA=}
+	id=${FAKE_BUILD_ID:-0f3c9a1e-1111-4222-8333-444455556666}
+	printf '%s\n' "$PWD" >"$state/submit-dir"
+	result=${FAKE_BUILD_STATUS:-SUCCESS}
+	jq -n --arg id "$id" --arg commit "$commit" --arg result "$result" \
+		--argjson failed "${FAKE_BUILD_FAILED_STEP:-99}" '
+		["build", "push", "push-latest", "run-migrations", "deploy", "smoke"] as $names
+		| {id: $id, status: $result, substitutions: {COMMIT_SHA: $commit},
+			steps: [range(0; 6) as $i | {
+				id: (if $names[$i] == "run-migrations" then "run-migrations" else null end),
+				name: "gcr.io/example/\($names[$i])",
+				status: (if $result == "SUCCESS" then "SUCCESS"
+					elif $result == "WORKING" then (if $i == 0 then "WORKING" else "QUEUED" end)
+					elif $i < $failed then "SUCCESS" elif $i == $failed then "FAILURE" else "QUEUED" end)
+			} | del(.id | nulls)]}' >"$state/builds/$id.json"
+	if [[ "$result" == SUCCESS && "${FAKE_BUILD_DEPLOYS:-1}" == 1 ]]; then
+		deploy_revision keycast-00010-new "$repository:$commit-$id" "sha256:$(printf 'e%.0s' {1..64})"
+		if [[ "${FAKE_ROLLOUT_FAILS:-}" == 1 ]]; then
+			# The new revision never became ready; the old one keeps traffic.
+			jq '.status.latestCreatedRevisionName = "keycast-00010-new" | .status.conditions[0].status = "False"
+				| .status.traffic = (input | .status.traffic)' "$state/service.json" "$state/service-before.json" >"$state/service.tmp"
+			mv "$state/service.tmp" "$state/service.json"
+		fi
+		if [[ "${FAKE_RACE:-}" == 1 ]]; then
+			deploy_revision keycast-00011-other "$repository:$commit-other-build" "sha256:$(printf 'f%.0s' {1..64})"
+		fi
+	fi
+	if [[ "${FAKE_BUILD_PRINTS_ID:-1}" == 1 ]]; then
+		printf '%s\n' "$id"
+	fi
+	;;
+"builds describe")
+	cat "$state/builds/$3.json"
+	;;
+"builds list")
+	cat "$state/ongoing.json"
+	;;
+"run services")
+	[[ "$3" == describe ]] || {
+		echo "fake gcloud: unexpected command: $*" >&2
+		exit 64
+	}
+	cat "$state/service.json"
+	;;
+"run revisions")
+	case "$3" in
+	describe) cat "$state/revisions/$4.json" ;;
+	list) jq -s . "$state"/revisions/*.json ;;
+	*)
+		echo "fake gcloud: unexpected command: $*" >&2
+		exit 64
+		;;
+	esac
+	;;
+"run jobs")
+	if [[ "$3 ${4:-}" == "executions list" ]]; then
+		cat "$state/executions.json"
+	else
+		echo "fake gcloud: unexpected command: $*" >&2
+		exit 64
 	fi
 	;;
 *)

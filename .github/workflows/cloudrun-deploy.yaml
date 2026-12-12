@@ -1,30 +1,31 @@
-# Deploys an already-built image to the production Cloud Run service.
+# Releases keycast to the production Cloud Run service, or rolls it back.
 #
-# Runs on a `cloudrun-deploy` repository dispatch or a manual run. It does not
-# build anything: the image tagged with the requested commit must already be in
-# the image repository. The steps live in scripts/cloudrun-deploy.sh.
+# Runs on a `cloudrun-deploy` repository dispatch or a manual run from main. A
+# release runs `bun run deploy`, the same path as a manual deploy, on the
+# requested commit of main: the clean-source preflight, then cloudbuild.yaml
+# (build, push <sha>-<build id>, keycast-migrate, deploy, smoke test). A
+# rollback builds nothing and runs no migrations: it puts the image of an
+# earlier revision back into service. The steps live in
+# scripts/cloudrun-deploy.sh, always taken from the commit this event was sent
+# for, never from the commit being released.
 #
-# Request fields (workflow inputs, or `client_payload` on a dispatch):
-#   tag                   Required. Commit SHA tag to deploy, 7 to 40 hex characters.
-#   expected_current_tag  Optional. The run stops unless the serving revision runs
+# Request fields (`client_payload` on a dispatch):
+#   source_sha            Required. Full commit SHA on main's first-parent history.
+#   tag                   Required. 7 to 40 characters of source_sha.
+#   source_ref            Required. Must be main.
+#   expected_current_tag  Required. The run stops unless the serving revision runs
 #                         this commit. Guards against replacing a newer release.
-#   skip_migrations       Optional. Skip the migration job.
-#   rollback              Optional, dispatch only. Also skips the migration job.
+#   rollback              Optional. Restore source_sha's image without a build or migrations.
+#   skip_migrations       Optional. Only accepted with rollback.
 #   application, image, environment
-#                         Optional, dispatch only. When present they must be
-#                         keycast, keycast, and production.
+#                         Optional. When present they must be keycast, keycast, and production.
 #   correlation_id        Optional. Echoed into the run summary for audit.
+# A manual run takes source_sha, expected_current_tag, rollback, and correlation_id.
 #
 # Required GitHub Variables (repo-level):
 #   GCP_WIF_PROVIDER_CLOUDRUN_PROD     Workload Identity Federation provider resource name
 #   GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD  Deployer service account email
-#   GCP_PROJECT_ID_CLOUDRUN_PROD       Project that hosts the service and the migration job
-#   CLOUDRUN_REGION                    Region of the service and the migration job
-#   CLOUDRUN_SERVICE                   Cloud Run service name
-#   CLOUDRUN_MIGRATE_JOB               Cloud Run migration job name. Use a job that only this
-#                                      workflow executes: see docs/DEPLOYMENT.md.
-#   CLOUDRUN_IMAGE_REPOSITORY          Image path without a tag: REGION-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE
-#
+# The project, region, service, and image repository are those in cloudbuild.yaml.
 # The values of these variables appear in this repository's public run logs.
 
 name: Cloud Run Deploy
@@ -34,17 +35,16 @@ on:
     types: [cloudrun-deploy]
   workflow_dispatch:
     inputs:
-      tag:
-        description: 'Commit SHA tag to deploy (7 to 40 hex characters)'
+      source_sha:
+        description: 'Full commit SHA on main to release, or to roll back to'
         required: true
         type: string
       expected_current_tag:
-        description: 'Stop unless the serving revision runs this commit SHA tag'
-        required: false
-        default: ''
+        description: 'Stop unless the serving revision runs this commit (7 to 40 hex characters)'
+        required: true
         type: string
-      skip_migrations:
-        description: 'Skip the migration job (use when rolling back to an earlier tag)'
+      rollback:
+        description: 'Restore the image of an earlier revision of source_sha, with no build and no migrations'
         required: false
         default: false
         type: boolean
@@ -54,8 +54,8 @@ on:
         default: ''
         type: string
 
-# One production deploy at a time. A queued run waits instead of cancelling the
-# one in progress.
+# One production release at a time. A queued run waits instead of cancelling
+# the one in progress. Builds started elsewhere are checked by the script.
 concurrency:
   group: keycast-cloudrun-production
   cancel-in-progress: false
@@ -66,9 +66,9 @@ permissions:
 
 jobs:
   deploy:
-    name: Deploy to Cloud Run
+    name: Release to Cloud Run
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     # Manual runs must use the workflow and script on the default branch.
     if: github.ref == 'refs/heads/main'
     env:
@@ -76,19 +76,35 @@ jobs:
       # fields never pass through an expression or a command line.
       GCP_WIF_PROVIDER_CLOUDRUN_PROD: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}
       GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD: ${{ vars.GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD }}
-      GCP_PROJECT_ID_CLOUDRUN_PROD: ${{ vars.GCP_PROJECT_ID_CLOUDRUN_PROD }}
-      CLOUDRUN_REGION: ${{ vars.CLOUDRUN_REGION }}
-      CLOUDRUN_SERVICE: ${{ vars.CLOUDRUN_SERVICE }}
-      CLOUDRUN_MIGRATE_JOB: ${{ vars.CLOUDRUN_MIGRATE_JOB }}
-      CLOUDRUN_IMAGE_REPOSITORY: ${{ vars.CLOUDRUN_IMAGE_REPOSITORY }}
+      TRUSTED_DIR: ${{ github.workspace }}/trusted
+      SOURCE_DIR: ${{ github.workspace }}/source
 
     steps:
+      # main as of this event, with full history: the validation logic and the
+      # evidence of what is on main both come from here.
       - uses: actions/checkout@v6
         with:
+          ref: ${{ github.sha }}
+          path: trusted
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: Validate request and repository variables
-        run: ./scripts/cloudrun-deploy.sh validate
+      - name: Validate request
+        id: request
+        run: trusted/scripts/cloudrun-deploy.sh validate
+
+      # The commit being released, in its own directory. The credentials file
+      # the auth step writes lands in the workspace root, outside the directory
+      # the build uploads.
+      - uses: actions/checkout@v6
+        if: steps.request.outputs.mode == 'release'
+        with:
+          ref: ${{ steps.request.outputs.source_sha }}
+          path: source
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        if: steps.request.outputs.mode == 'release'
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
@@ -99,5 +115,7 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@v3
 
-      - name: Check, migrate, deploy, and smoke test
-        run: ./scripts/cloudrun-deploy.sh deploy
+      - name: Release or roll back, then verify
+        env:
+          MODE: ${{ steps.request.outputs.mode }}
+        run: trusted/scripts/cloudrun-deploy.sh "$MODE"
