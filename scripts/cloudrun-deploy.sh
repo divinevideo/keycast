@@ -343,11 +343,14 @@ check_expected_current_tag() {
 require_no_ongoing_build() {
 	local count
 
-	# gcloud lists 50 builds unless told otherwise. --limit=unlimited pages
-	# through every queued and working build in the global region, where
-	# `gcloud builds submit` without --region sends them. The keycast filter
-	# runs here, on the full list, so no server-side filter semantics matter.
-	count=$(run_gcloud builds list --ongoing --limit=unlimited --format=json 2>/dev/null |
+	# Every build that has not finished: PENDING (awaiting approval), QUEUED,
+	# and WORKING. --ongoing would leave PENDING out. gcloud turns this filter
+	# into the server-side filter status="PENDING" OR status="QUEUED" OR
+	# status="WORKING" (api_lib/cloudbuild/filter_rewrite.py). gcloud lists 50
+	# builds unless told otherwise, so --limit=unlimited pages through all of
+	# them, in the global region where `gcloud builds submit` without --region
+	# sends them. The keycast match runs here, on the full list.
+	count=$(run_gcloud builds list '--filter=status:(PENDING QUEUED WORKING)' --limit=unlimited --format=json 2>/dev/null |
 		jq --arg prefix "$IMAGE_REPOSITORY:" \
 			'[.[]? | select(any(.images[]?; startswith($prefix)))] | length') || count=""
 	[[ "$count" =~ ^[0-9]+$ ]] || die "Could not list running Cloud Build builds. Nothing was changed."
@@ -519,13 +522,9 @@ wait_for_build() {
 			fi
 			migrations_status=$(jq -r '[.steps[]? | select(.id == "run-migrations")][0].status // ""' <<<"$build_json")
 			outcome=$(migration_outcome "$migrations_status")
-			# The deploy and smoke test steps follow run-migrations. A failure
-			# there can leave the new revision serving.
-			if [[ "$failed_index" =~ ^[0-9]+$ ]] && (($(jq '[.steps // [] | to_entries[] | select(.value.id == "run-migrations")][0].key // 1000000' <<<"$build_json") < failed_index)); then
-				outcome="$outcome The deploy step may have run, so the new revision may be serving. Check which revision is serving."
-			else
-				outcome="$outcome The previous revision keeps serving."
-			fi
+			# Which revision serves was not read, and a build can fail after
+			# its deploy step, even after every step succeeded.
+			outcome="$outcome Check which revision is serving."
 			stop "failed. Build \`$build_id\` ended with status $status. $outcome" \
 				"Build $build_id ended with status $status at step $failed_index$failed_label. $outcome The build logs have the detail."
 			;;
@@ -744,7 +743,7 @@ rollback() {
 		[[ "$observed" == "$replaced_generation" && "$ready" == True ]] && break
 		if [[ "$observed" == "$replaced_generation" && "$ready" == False ]]; then
 			stop "failed. The restored revision did not become ready." \
-				"The restored revision did not become ready. The previous revision keeps serving. Check the service."
+				"The restored revision did not become ready. Check which revision is serving."
 		fi
 		if ((SECONDS >= deadline)); then
 			stop "failed. The rollout did not finish in $timeout seconds." \

@@ -107,7 +107,9 @@ case "$1 $2" in
 					elif $result == "WORKING" then (if $i == 0 then "WORKING" else "QUEUED" end)
 					elif $i < $failed then "SUCCESS" elif $i == $failed then "FAILURE" else "QUEUED" end)
 			} | del(.id | nulls)]}' >"$state/builds/$id.json"
-	if [[ "$result" == SUCCESS && "${FAKE_BUILD_DEPLOYS:-1}" == 1 ]]; then
+	# The deploy step is step 4. A build can still fail after every step has
+	# succeeded, for example while pushing its top-level images.
+	if [[ ("$result" == SUCCESS || ("$result" == FAILURE && ${FAKE_BUILD_FAILED_STEP:-99} -gt 4)) && "${FAKE_BUILD_DEPLOYS:-1}" == 1 ]]; then
 		deploy_revision keycast-00010-new "$repository:$commit-$id" "sha256:$(printf 'e%.0s' {1..64})"
 		if [[ "${FAKE_ROLLOUT_FAILS:-}" == 1 ]]; then
 			# The new revision never became ready; the old one keeps traffic.
@@ -127,14 +129,22 @@ case "$1 $2" in
 	cat "$state/builds/$3.json"
 	;;
 "builds list")
-	# Like gcloud: --ongoing keeps QUEUED and WORKING builds, and without
-	# --limit only the first 50 are printed.
-	[[ " $* " == *" --ongoing "* ]] || {
-		echo "fake gcloud: builds list without --ongoing" >&2
+	# Like gcloud: --ongoing keeps only QUEUED and WORKING builds, the filter
+	# status:(PENDING QUEUED WORKING) keeps those three, and without --limit
+	# only the first 50 are printed. Any other listing is unexpected.
+	statuses=""
+	if [[ " $* " == *" --ongoing "* ]]; then
+		statuses='["QUEUED","WORKING"]'
+	fi
+	if [[ "$(flag --filter "$@" || true)" == "status:(PENDING QUEUED WORKING)" ]]; then
+		statuses=${statuses:-'["PENDING","QUEUED","WORKING"]'}
+	fi
+	[[ -n "$statuses" ]] || {
+		echo "fake gcloud: unexpected builds list: $*" >&2
 		exit 64
 	}
 	limit=$(flag --limit "$@" || echo 50)
-	jq --arg limit "$limit" '[.[] | select(.status == "QUEUED" or .status == "WORKING")]
+	jq --argjson statuses "$statuses" --arg limit "$limit" '[.[] | select(.status as $s | $statuses | index($s))]
 		| if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/ongoing.json"
 	;;
 "run services")

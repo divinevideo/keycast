@@ -425,7 +425,7 @@ jq -n --arg image "$repository:$c2-other" '
 	+ [{id: "keycast", status: "QUEUED", images: [$image]}]' >"$state/ongoing.json"
 run release "$(forward "$c2" "$c1")"
 expect_failure "Another keycast build is in progress"
-expect_call "builds list --ongoing --limit=unlimited"
+expect_call "builds list --filter=status:(PENDING QUEUED WORKING) --limit=unlimited"
 expect_untouched
 
 case_name="release sees an unfinished migration behind 50 finished ones"
@@ -491,6 +491,14 @@ release stops when the migration job has two containers|two|The migration job do
 release stops when the migration job carries a breakglass annotation|breakglass|The migration job carries a Binary Authorization breakglass annotation
 release stops when the migration job cannot be read|missing|Could not read the migration job
 CASES
+
+case_name="release stops while a keycast build awaits approval"
+new_state "$c1" "$c2"
+jq -n --arg image "$repository:$c2-pending" '[{id: "x", status: "PENDING", images: [$image]}]' >"$state/ongoing.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "Another keycast build is in progress"
+expect_call "builds list --filter=status:(PENDING QUEUED WORKING) --limit=unlimited"
+expect_untouched
 
 case_name="release ignores running builds of other images"
 new_state "$c1" "$c2"
@@ -568,7 +576,7 @@ new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE FAKE_BUILD_FAILED_STEP=0
 expect_failure "Build $build_id ended with status FAILURE at step 0"
 grep -Fq "Migrations did not run" "$output" || fail "did not say migrations did not run"
-grep -Fq "The previous revision keeps serving" "$output" || fail "did not say the previous revision serves"
+grep -Fq "Check which revision is serving" "$output" || fail "did not ask to check which revision serves"
 [[ ! -s "$state/curl.log" ]] || fail "health checks ran"
 
 case_name="release reports a build that fails in migrations"
@@ -582,10 +590,25 @@ new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE FAKE_BUILD_FAILED_STEP=5
 expect_failure "at step 5"
 grep -Fq "Migrations were applied" "$output" || fail "did not say migrations were applied"
-grep -Fq "the new revision may be serving" "$output" || fail "did not warn that the new revision may serve"
-if grep -Fq "previous revision keeps serving" "$output"; then
-	fail "claimed the previous revision serves after the deploy step"
-fi
+grep -Fq "Check which revision is serving" "$output" || fail "did not ask to check which revision serves"
+
+case_name="release reports a build that fails after every step succeeded"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE
+expect_failure "ended with status FAILURE at step unknown"
+grep -Fq "Check which revision is serving" "$output" || fail "did not ask to check which revision serves"
+[[ $(jq -r '.status.traffic[0].revisionName' "$state/service.json") == keycast-00010-new ]] ||
+	fail "fixture did not deploy the new revision"
+
+for failed_step in 0 3 5 99; do
+	case_name="failed build at step $failed_step makes no claim about the serving revision"
+	new_state "$c1" "$c2"
+	run release "$(forward "$c2" "$c1")" FAKE_BUILD_STATUS=FAILURE FAKE_BUILD_FAILED_STEP=$failed_step
+	expect_failure "Check which revision is serving"
+	if grep -Eiq "keeps serving|may be serving" "$output" "$state/summary"; then
+		fail "a failed build claimed which revision serves without reading it"
+	fi
+done
 
 case_name="release reports a build that does not finish"
 new_state "$c1" "$c2"
@@ -710,6 +733,13 @@ jq '.metadata.resourceVersion = ""' "$state/service.json" >"$state/s.tmp" && mv 
 cp "$state/service.json" "$state/service-before.json"
 run release "$(forward "$c2" "$c1")"
 expect_failure "The service has no resource version"
+expect_untouched
+
+case_name="rollback stops while a keycast build awaits approval"
+new_state "$c2" "$c2"
+jq -n --arg image "$repository:$c2-pending" '[{id: "x", status: "PENDING", images: [$image]}]' >"$state/ongoing.json"
+run rollback "$(rollback_request "$c1" "$c2")"
+expect_failure "Another keycast build is in progress"
 expect_untouched
 
 case_name="rollback stops when traffic is pinned to a named revision"
