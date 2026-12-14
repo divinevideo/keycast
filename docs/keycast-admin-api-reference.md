@@ -603,3 +603,27 @@ the sync worker. Both queues are written only for accounts whose consent state i
 those are the only contacts the sync created. If the worker cannot deliver a deletion inside the
 window, privacy retention wins: the queued address is removed even though the external contact may
 remain until another reconciliation catches it.
+
+---
+
+## Minor status read (service token)
+
+Read-only endpoint for services that only need to know whether a pubkey belongs to an approved minor
+(for example, the quest service in `divine-badges`). Authenticates with the dedicated
+`KEYCAST_MINOR_STATUS_READ_TOKEN` (constant-time bearer check), never with `KEYCAST_SERVICE_TOKEN`
+or an admin UCAN, and is scoped to the request's tenant.
+
+This credential is deliberately separate from `KEYCAST_SERVICE_TOKEN`: it cannot authorize any other
+service-admin route, and `KEYCAST_SERVICE_TOKEN` is neither accepted by nor required for this route.
+
+### `GET /api/admin/users/:pubkey/minor-status`
+
+- **Auth**: `Authorization: Bearer <KEYCAST_MINOR_STATUS_READ_TOKEN>`
+- **Path parameter**: `pubkey` — 64-character lowercase hex Nostr public key.
+- **Responses**:
+  - `200 OK`: `{ "verified_minor": true }` or `{ "verified_minor": false }`. No status, suspension,
+    email, timestamp, or claim fields are returned.
+  - `400 Bad Request`: `pubkey` is not a 64-character lowercase hex string.
+  - `401 Unauthorized`: missing or invalid `KEYCAST_MINOR_STATUS_READ_TOKEN`.
+  - `404 Not Found`: no Keycast user exists for `pubkey` in the caller's tenant.
+  - `500 Internal Server Error`: `KEYCAST_MINOR_STATUS_READ_TOKEN` is not configured on the server.

@@ -109,6 +109,15 @@ the same token for the marketing sync worker. Because Cloud Build binds this sec
 during revision creation, a missing secret or access grant fails the entire deploy;
 an unset variable only fails the marketing endpoints closed outside that deploy path.
 
+The read-only minor-status lookup endpoint (`GET /api/admin/users/:pubkey/minor-status`)
+likewise uses its own dedicated credential, `KEYCAST_MINOR_STATUS_READ_TOKEN`. Never
+reuse `KEYCAST_SERVICE_TOKEN` for it. Before enabling it in production, an operator must
+provision a dedicated secret in Secret Manager, grant the Cloud Run runtime service
+account access, bind `KEYCAST_MINOR_STATUS_READ_TOKEN` on the Cloud Run service, and
+configure the same token for `divine-badges` (production and preview). Until the env var
+is configured, the minor-status endpoint fails closed (`500`) without affecting other
+routes or deploys.
+
 Retention compaction and replay of compacted operations additionally require a
 versioned `KEYCAST_RETENTION_DIGEST_KEYS` secret in the format documented in
 `docs/RETENTION.md`. Each environment must generate its own roots and retain old
@@ -370,6 +379,10 @@ an environment-specific Kubernetes Secret using the rotation format in
 The email marketing sync endpoints additionally require
 `KEYCAST_EMAIL_MARKETING_SERVICE_TOKEN`. Each environment must inject it from a
 marketing-specific Kubernetes Secret; do not reuse `KEYCAST_SERVICE_TOKEN`.
+
+The read-only minor-status lookup endpoint additionally requires
+`KEYCAST_MINOR_STATUS_READ_TOKEN`. Each environment must inject it from a
+dedicated Kubernetes Secret; do not reuse `KEYCAST_SERVICE_TOKEN`.
 
 The migration job also reads:
 
