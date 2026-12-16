@@ -374,12 +374,17 @@ pub fn api_routes(
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
-    // Service-authenticated admin routes (for relay-manager, COOP)
-    // Uses service-scoped Bearer auth, not UCAN. Account deletion has its own token.
+    // Service-authenticated admin routes (for relay-manager, COOP, quest service)
+    // Uses service-scoped Bearer auth, not UCAN. Account deletion and minor-status
+    // read each use their own dedicated token.
     let service_admin_routes = Router::new()
         .route(
             "/admin/users/:pubkey/status",
             get(admin::get_user_status_admin).put(admin::set_user_status_admin),
+        )
+        .route(
+            "/admin/users/:pubkey/minor-status",
+            get(admin::get_user_minor_status_admin),
         )
         .route(
             "/admin/users/:pubkey/verified-minor",

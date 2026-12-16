@@ -2451,6 +2451,19 @@ pub(crate) fn authorize_service_token(headers: &HeaderMap) -> Result<(), ApiErro
     )
 }
 
+/// Constant-time bearer check against the read-only minor-status credential.
+///
+/// Deliberately separate from `KEYCAST_SERVICE_TOKEN` so callers that only need
+/// to check `verified_minor` (such as the quest service) cannot reach
+/// account-mutating or broader service-admin routes, and vice versa.
+fn authorize_minor_status_read_token(headers: &HeaderMap) -> Result<(), ApiError> {
+    authorize_configured_service_token(
+        headers,
+        "KEYCAST_MINOR_STATUS_READ_TOKEN",
+        "Minor status read credential not configured",
+    )
+}
+
 /// Constant-time bearer check for a service credential held in an environment
 /// variable. Callers supply the missing-configuration message so each endpoint
 /// controls whether its response names the credential.
@@ -2538,6 +2551,38 @@ pub async fn get_user_status_admin(
         verified_minor_at,
         email_unconfirmed,
         status_version,
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MinorStatusResponse {
+    pub verified_minor: bool,
+}
+
+/// Read-only lookup of whether a Keycast account is an approved minor.
+///
+/// Authorized by `KEYCAST_MINOR_STATUS_READ_TOKEN` (never `KEYCAST_SERVICE_TOKEN`).
+/// Returns only `{ "verified_minor": bool }` for existing accounts in the caller's
+/// tenant, 404 when Keycast has no row for the pubkey, and 400 for malformed pubkeys.
+pub async fn get_user_minor_status_admin(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Path(pubkey): Path<String>,
+) -> ApiResult<Json<MinorStatusResponse>> {
+    authorize_minor_status_read_token(&headers)?;
+    validate_pubkey_path(&pubkey)?;
+
+    let tenant_id = tenant.0.id;
+    let user_repo = UserRepository::new(auth_state.state.db.clone());
+
+    let row = user_repo
+        .get_verified_minor(&pubkey, tenant_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+
+    Ok(Json(MinorStatusResponse {
+        verified_minor: row.verified_minor,
     }))
 }
 
