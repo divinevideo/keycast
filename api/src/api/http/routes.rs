@@ -12,8 +12,8 @@ use tower::{timeout::error::Elapsed, ServiceBuilder};
 
 use crate::api::http::{
     admin, ap, atproto, atproto_oauth, auth, claim, email_marketing, expensive_work, headless,
-    metrics, nostr_rpc, oauth, og_diviner, policies, retention, service_deletion,
-    service_provisioning, teams,
+    metrics, nostr_rpc, oauth, oauth_device, og_diviner, policies, retention, service_deletion,
+    service_provisioning, social_login, teams,
 };
 use crate::email_delivery::EmailDeliveryService;
 use crate::state::KeycastState;
@@ -62,6 +62,20 @@ pub fn public_verify_email_route(
         .with_state(AuthState { state, auth_tx })
 }
 
+/// This browser flow uses the first-party session cookie and same-origin forms.
+pub fn device_verification_route(state: Arc<KeycastState>) -> Router {
+    Router::new()
+        .route(
+            oauth_device::VERIFICATION_PATH,
+            get(oauth_device::verify_page).post(oauth_device::verify_decision),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .with_state(AuthState {
+            state,
+            auth_tx: None,
+        })
+}
+
 /// Build API routes - pure JSON endpoints, no HTML
 /// Returns unrooted Router that can be nested at any path (e.g., /api, /v1, etc.)
 pub fn api_routes(
@@ -88,6 +102,8 @@ pub fn api_routes(
 
     let email_sender = email_delivery.sender();
     let auth_state = AuthState { state, auth_tx };
+    // One instance, so the native and login-page sign-ins share the provider key cache.
+    let social_providers = Arc::new(crate::social_identity::SocialLoginProviders::from_env());
 
     // Routes that need restricted CORS (first-party only + credentials)
     // These endpoints accept user credentials and must prevent phishing
@@ -96,6 +112,9 @@ pub fn api_routes(
         .route("/auth/login", post(auth::login))
         .route("/oauth/login", post(oauth::oauth_login))
         .route("/oauth/register", post(oauth::oauth_register))
+        .route("/oauth/social-login", post(social_login::web_social_login))
+        .layer(axum::Extension(email_delivery.clone()))
+        .layer(axum::Extension(social_providers.clone()))
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
@@ -138,8 +157,15 @@ pub fn api_routes(
         .route("/oauth/authorize", get(oauth::authorize_get))
         .route("/oauth/authorize", post(oauth::authorize_post))
         .route("/oauth/token", post(oauth::token))
+        .route(
+            oauth_device::AUTHORIZATION_PATH,
+            post(oauth_device::authorize).layer(axum::Extension(email_delivery.clone())),
+        )
+        .route(oauth_device::SESSION_PATH, get(oauth_device::session))
+        .route(oauth_device::REVOCATION_PATH, post(oauth_device::revoke))
         .route("/oauth/poll", get(oauth::poll)) // iOS PWA polling endpoint
         .route("/oauth/connect", post(oauth::connect_post))
+        .layer(axum::Extension(social_providers.clone()))
         .layer(public_cors.clone())
         .with_state(auth_state.clone());
 
@@ -204,6 +230,10 @@ pub fn api_routes(
             post(auth::verify_password_for_export),
         )
         .route("/user/change-password", post(auth::change_password))
+        .route(
+            "/user/start-password-setup",
+            post(auth::start_password_setup),
+        )
         .route("/user/change-email", post(auth::change_email))
         .layer(axum::Extension(auth_state.state.bcrypt.clone()))
         .layer(axum::Extension(email_delivery.clone()))
@@ -227,6 +257,10 @@ pub fn api_routes(
     let bunker_routes = Router::new()
         .route("/user/bunker/create", post(auth::create_bunker))
         .route("/user/sessions/revoke", post(auth::revoke_session))
+        .route(
+            "/user/device-sessions/revoke",
+            post(auth::revoke_device_session),
+        )
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
@@ -276,6 +310,20 @@ pub fn api_routes(
         .route("/headless/authorize", post(headless::headless_authorize))
         .route("/headless/verify-pin", post(headless::headless_verify_pin))
         .route("/headless/resend-pin", post(headless::headless_resend_pin))
+        .route(
+            "/headless/social-login",
+            post(social_login::headless_social_login),
+        )
+        // Apple's return URL for the Android app: a form post from appleid.apple.com that is
+        // redirected to the app.
+        .route(
+            "/headless/social-login/apple/callback",
+            post(social_login::apple_android_callback).layer(axum::extract::DefaultBodyLimit::max(
+                social_login::APPLE_ANDROID_CALLBACK_BODY_LIMIT,
+            )),
+        )
+        .layer(axum::Extension(social_providers))
+        .layer(axum::Extension(email_delivery.clone()))
         .with_state(auth_state.clone());
 
     // Admin routes (for preloaded accounts and claim tokens)

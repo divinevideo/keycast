@@ -179,6 +179,17 @@ pub trait EmailSender: Send + Sync {
         cancel_token: &str,
     ) -> Result<(), EmailSendError>;
 
+    /// Tell the account owner that a sign-in provider (Google, Apple) was linked to their
+    /// account, so an unexpected link does not go unnoticed. `provider_name` is the display name.
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError>;
+
+    async fn send_social_mailbox_code(&self, email: &str, code: &str)
+        -> Result<(), EmailSendError>;
+
     /// Get captured emails (only available in dev/test mode)
     fn get_captured_emails(&self) -> Vec<CapturedEmail> {
         vec![]
@@ -276,6 +287,22 @@ impl Default for DevEmailSender {
 
 #[async_trait]
 impl EmailSender for DevEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: email.to_string(),
+                subject: social_mailbox_code_subject(code),
+                verification_url: None,
+                reset_url: None,
+                pin: Some(code.to_string()),
+            });
+        }
+        Ok(())
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
@@ -448,6 +475,25 @@ impl EmailSender for DevEmailSender {
                 // Store the confirm link for test inspection; cancel link goes in reset_url.
                 verification_url: Some(confirm_url),
                 reset_url: Some(cancel_url),
+                pin: None,
+            });
+        }
+
+        Ok(())
+    }
+
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError> {
+        let reset_url = format!("{}/forgot-password", self.base_url);
+        if let Ok(mut captured) = self.captured.lock() {
+            captured.push(CapturedEmail {
+                to: to_email.to_string(),
+                subject: social_account_linked_subject(provider_name),
+                verification_url: None,
+                reset_url: Some(reset_url),
                 pin: None,
             });
         }
@@ -639,6 +685,19 @@ fn duration_from_env(name: &str, default_ms: u64) -> Duration {
 
 #[async_trait]
 impl EmailSender for SendGridEmailSender {
+    async fn send_social_mailbox_code(
+        &self,
+        email: &str,
+        code: &str,
+    ) -> Result<(), EmailSendError> {
+        self.send_email(
+            email,
+            &social_mailbox_code_subject(code),
+            &social_mailbox_code_html(code),
+            &social_mailbox_code_text(code),
+        )
+        .await
+    }
     async fn send_verification_email(
         &self,
         to_email: &str,
@@ -873,6 +932,83 @@ impl EmailSender for SendGridEmailSender {
         self.send_email(to_old_email, &subject, &html_content, &text_content)
             .await
     }
+
+    async fn send_social_account_linked(
+        &self,
+        to_email: &str,
+        provider_name: &str,
+    ) -> Result<(), EmailSendError> {
+        let reset_url = format!("{}/forgot-password", self.base_url);
+        let provider_html = html_escape(provider_name);
+        let subject = social_account_linked_subject(provider_name);
+        let html_content = format!(
+            r#"
+            <html>
+            <body style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+                <h1 style="color: #00B488;">{provider} sign-in added</h1>
+                <p>You can now sign in to your {brand} account with {provider}. Your account, your posts and your key stay exactly as they were.</p>
+                <p style="margin: 20px 0;">
+                    <strong>Wasn't you?</strong> Reset your password right away and let the {brand} team know.
+                </p>
+                <div style="margin: 20px 0;">
+                    <a href="{reset_url}"
+                       style="background: #b00020; color: #fff; padding: 10px 20px; text-decoration: none; border-radius: 4px; display: inline-block; font-weight: bold;">
+                        Reset Password
+                    </a>
+                </div>
+            </body>
+            </html>
+            "#,
+            provider = provider_html,
+            reset_url = reset_url,
+            brand = BRAND_NAME
+        );
+        let text_content = format!(
+            "You can now sign in to your {brand} account with {provider}. Your account, your posts and your key stay exactly as they were.\n\nWasn't you? Reset your password right away and let the {brand} team know:\n{reset_url}",
+            provider = provider_name, reset_url = reset_url, brand = BRAND_NAME
+        );
+
+        self.send_email(to_email, &subject, &html_content, &text_content)
+            .await
+    }
+}
+
+/// Subject of the "sign-in provider linked" notification.
+fn social_account_linked_subject(provider_name: &str) -> String {
+    format!("{provider_name} sign-in was added to your {BRAND_NAME} account")
+}
+
+/// Subject of the Google/Apple sign-in code email. The code leads, so mail apps can offer to
+/// copy or fill it straight from the notification.
+fn social_mailbox_code_subject(code: &str) -> String {
+    format!("{code} is your {BRAND_NAME} sign-in code")
+}
+
+fn social_mailbox_code_html(code: &str) -> String {
+    format!(
+        r#"
+        <html>
+        <body style="font-family: sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
+            <h1 style="color: #00B488;">Here's your sign-in code</h1>
+            <p>Enter it in {brand} to finish signing in.</p>
+            <div style="margin: 30px 0;">
+                <span style="display: inline-block; background: #D0FBCB; color: #07241B; border-radius: 8px; padding: 14px 16px 14px 24px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 32px; font-weight: bold; letter-spacing: 8px;">{code}</span>
+            </div>
+            <p style="color: #666; font-size: 14px;">It works for 5 minutes, and only for the sign-in you just started.</p>
+            <p style="color: #666; font-size: 14px; margin-top: 30px;">Didn't try to sign in? Ignore this email and don't share the code with anyone. Your account stays as it is.</p>
+        </body>
+        </html>
+        "#,
+        brand = BRAND_NAME,
+        code = html_escape(code),
+    )
+}
+
+fn social_mailbox_code_text(code: &str) -> String {
+    format!(
+        "Your {brand} sign-in code is {code}.\n\nEnter it in {brand} to finish signing in. It works for 5 minutes, and only for the sign-in you just started.\n\nDidn't try to sign in? Ignore this email and don't share the code with anyone. Your account stays as it is.",
+        brand = BRAND_NAME,
+    )
 }
 
 /// Create the appropriate email sender based on environment
@@ -1039,6 +1175,35 @@ mod tests {
         assert!(!html.to_lowercase().contains("verification code"));
         assert!(!text.to_lowercase().contains("verification code"));
         assert!(html.contains(url));
+    }
+
+    #[test]
+    fn social_mailbox_code_email_leads_with_the_code_and_the_brand() {
+        let subject = social_mailbox_code_subject("482913");
+        let html = social_mailbox_code_html("482913");
+        let text = social_mailbox_code_text("482913");
+        assert!(subject.starts_with("482913 "), "{subject}");
+        assert!(subject.contains(BRAND_NAME));
+        assert!(html.contains(">482913<"), "the code stands on its own");
+        assert!(text.contains("482913"));
+        for body in [&subject, &html, &text] {
+            assert!(!body.contains("Keycast"), "{body}");
+            assert!(body.contains(BRAND_NAME));
+        }
+        assert!(html.contains("5 minutes") && text.contains("5 minutes"));
+    }
+
+    #[tokio::test]
+    async fn dev_sender_captures_the_social_mailbox_code() {
+        let sender = DevEmailSender::new();
+        sender
+            .send_social_mailbox_code("user@example.com", "482913")
+            .await
+            .unwrap();
+        let captured = sender.get_captured_emails();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].pin.as_deref(), Some("482913"));
+        assert_eq!(captured[0].subject, social_mailbox_code_subject("482913"));
     }
 
     #[test]

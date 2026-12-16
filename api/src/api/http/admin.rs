@@ -20,7 +20,6 @@ use keycast_core::repositories::{
     AdminUserLookup, AdminUserMatchKind, AuthEventRepository, ClaimTokenRepository,
     FullAdminStatusRow, OAuthAuthorizationRepository, RegisteredClient, RegisteredClientRepository,
     RepositoryError, SetVerifiedMinorOutcome, SupportAdminRepository, UserRepository,
-    VerifiedMinorRow,
 };
 use keycast_core::types::claim_token::generate_claim_token;
 use keycast_core::types::user::UserStatus;
@@ -2498,6 +2497,13 @@ pub struct UserStatusResponse {
     pub verified_minor: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_minor_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Stored email that has not been confirmed (`email_verified` explicitly
+    /// false). Always serialized.
+    pub email_unconfirmed: bool,
+    /// Counter that moves on every status write, same-status writes included.
+    /// Send it back as `expected_status_version` to refuse a write if any status
+    /// write landed since this read. Always serialized.
+    pub status_version: i64,
 }
 
 pub async fn get_user_status_admin(
@@ -2516,6 +2522,8 @@ pub async fn get_user_status_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2528,6 +2536,8 @@ pub async fn get_user_status_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     }))
 }
 
@@ -2540,6 +2550,18 @@ pub struct SetUserStatusRequest {
     /// actor_pubkey is NOT NULL, so an absent actor falls back to log-only
     /// (same contract as clear_verified_minor_admin).
     pub actor: Option<String>,
+    /// Optional precondition. When present the status is written only if the
+    /// account's current status equals this value (a single compare-and-set in
+    /// the database); otherwise nothing is written and the response is 409 with
+    /// a `status_mismatch:` error. Absent: the write is unconditional.
+    pub expected_status: Option<String>,
+    /// Optional precondition on the account's `status_version` (from a prior GET
+    /// or PUT). When present the write applies only if no status write, a
+    /// same-status re-suspend included, landed since that read; otherwise 409
+    /// `status_mismatch:`. Absent or null: no version precondition. Taken as a raw
+    /// JSON value so a non-integer is answered with a 400 naming the field rather
+    /// than the extractor's generic rejection.
+    pub expected_status_version: Option<serde_json::Value>,
 }
 
 pub async fn set_user_status_admin(
@@ -2562,6 +2584,30 @@ pub async fn set_user_status_admin(
                 "Invalid status. Must be: active, suspended, banned",
             ))
         }
+    };
+
+    let expected_status = match req.expected_status.as_deref() {
+        None => None,
+        Some("active") => Some(UserStatus::Active),
+        Some("suspended") => Some(UserStatus::Suspended),
+        Some("banned") => Some(UserStatus::Banned),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "Invalid expected_status. Must be: active, suspended, banned",
+            ))
+        }
+    };
+
+    let expected_status_version = match req.expected_status_version.as_ref() {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(version) => Some(version),
+            None => {
+                return Err(ApiError::bad_request(
+                    "Invalid expected_status_version. Must be an integer",
+                ))
+            }
+        },
     };
 
     // Validate the optional actor as a 64-char hex pubkey so a T&S action never
@@ -2592,9 +2638,28 @@ pub async fn set_user_status_admin(
     } else {
         reason_clean.as_deref()
     };
-    let (old_status, updated_status, suspended_reason, suspended_at) = user_repo
-        .set_user_status(&pubkey, tenant_id, &status, reason)
-        .await?;
+    let Some((old_status, updated_status, suspended_reason, suspended_at, status_version)) =
+        user_repo
+            .set_user_status_if(
+                &pubkey,
+                tenant_id,
+                &status,
+                reason,
+                expected_status.as_ref(),
+                expected_status_version,
+            )
+            .await?
+    else {
+        // Precondition failed: nothing was written, so no cache invalidation,
+        // audit row or status-change log. The caller re-reads and decides.
+        return Err(ApiError::conflict(if expected_status_version.is_some() {
+            // Either precondition may be the one that failed, and the status
+            // itself may not have changed.
+            "status_mismatch: expected_status or expected_status_version does not match the account"
+        } else {
+            "status_mismatch: account status is not the expected_status"
+        }));
+    };
     super::nostr_rpc::invalidate_account_status_cache(
         &auth_state.state.account_status_cache,
         &pubkey,
@@ -2646,18 +2711,21 @@ pub async fn set_user_status_admin(
         }
     }
 
-    // set_user_status doesn't return verified_minor, so fetch it separately.
-    // This is the write path (infrequent), so the extra query is acceptable.
-    let VerifiedMinorRow {
-        verified_minor,
-        verified_minor_at,
-    } = user_repo
-        .get_verified_minor(&pubkey, tenant_id)
+    // set_user_status_if doesn't return verified_minor or email state, so fetch
+    // them separately. This is the write path (infrequent), so the extra query
+    // is acceptable. Status fields and status_version come from the update
+    // above, not this read.
+    let (verified_minor, verified_minor_at, email_unconfirmed) = user_repo
+        .get_full_admin_status(&pubkey, tenant_id)
         .await?
-        .unwrap_or(VerifiedMinorRow {
-            verified_minor: false,
-            verified_minor_at: None,
-        });
+        .map(|row| {
+            (
+                row.verified_minor,
+                row.verified_minor_at,
+                row.email_unconfirmed,
+            )
+        })
+        .unwrap_or((false, None, false));
 
     Ok(Json(UserStatusResponse {
         pubkey,
@@ -2666,6 +2734,8 @@ pub async fn set_user_status_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     }))
 }
 
@@ -2846,6 +2916,8 @@ pub async fn clear_verified_minor_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2858,6 +2930,8 @@ pub async fn clear_verified_minor_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     }))
 }
 
@@ -2945,6 +3019,8 @@ pub async fn set_verified_minor_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2957,6 +3033,8 @@ pub async fn set_verified_minor_admin(
         suspended_at,
         verified_minor,
         verified_minor_at,
+        email_unconfirmed,
+        status_version,
     }))
 }
 

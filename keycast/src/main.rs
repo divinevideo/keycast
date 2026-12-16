@@ -1012,6 +1012,7 @@ async fn cache_control_middleware(request: Request<Body>, next: Next) -> Respons
         || path.starts_with("/health")
         || path == "/livez"
         || path == "/verify-email"
+        || path == "/device"
         || path == "/email-verification/continue"
     {
         // Dynamic content - no caching
@@ -1207,11 +1208,19 @@ fn request_span(request: &Request<Body>) -> tracing::Span {
         })
         .unwrap_or_else(|| "missing-request-id".to_string());
 
+    // Device codes can appear in the verification and phone login URLs.
+    let request_uri = request.uri();
+    let uri = match request_uri.path() {
+        "/device" | "/login" => request_uri.path(),
+        _ => request_uri
+            .path_and_query()
+            .map_or(request_uri.path(), |value| value.as_str()),
+    };
     tracing::span!(
         Level::INFO,
         "request",
         method = %request.method(),
-        uri = %request.uri(),
+        uri = %uri,
         trace_id = %trace_id,
     )
 }
@@ -1481,9 +1490,6 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         .build();
     tracing::info!("✔︎ Tenant cache initialized (preload deferred)");
 
-    let _bcrypt_cleanup_handle =
-        keycast_api::auth_cleanup::spawn_cleanup_task(database.pool.clone());
-
     // Create secret pool for instant authorization creation
     // Background producer pre-computes (secret, bcrypt_hash) pairs
     let secret_pool = keycast_core::secret_pool::SecretPool::default();
@@ -1522,6 +1528,7 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         signer_handlers: None, // Deprecated: api uses http_handler_cache with on-demand loading
         http_handler_cache: new_http_handler_cache(),
         account_status_cache: keycast_api::state::new_account_status_cache(),
+        moderation_pubkeys: keycast_core::moderation_dm::moderation_pubkeys().into(),
         server_keys,
         tenant_cache,
         bcrypt: bcrypt.clone(),
@@ -1529,6 +1536,10 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         secret_pool: secret_pool_receiver,
         activity_logger,
     });
+    let _auth_cleanup_handle = keycast_api::auth_cleanup::spawn_cleanup_task(
+        api_state.db.clone(),
+        api_state.key_manager.clone(),
+    );
 
     // Set global state for routes that use it
     keycast_api::state::KEYCAST_STATE
@@ -1659,6 +1670,9 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         .with_state(database.pool.clone())
         // Canonical public verification path used by iOS Universal Links and Android App Links.
         .merge(public_verify_email_route)
+        .merge(keycast_api::api::http::routes::device_verification_route(
+            api_state.clone(),
+        ))
         // Apple/Android app association files
         .nest("/.well-known", well_known_routes)
         // All API endpoints under /api prefix

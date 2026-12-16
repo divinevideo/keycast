@@ -81,6 +81,7 @@ fn create_test_auth_state(pool: PgPool) -> (AuthState, JoinHandle<()>) {
             signer_handlers: None,
             http_handler_cache: new_http_handler_cache(),
             account_status_cache: keycast_api::state::new_account_status_cache(),
+            moderation_pubkeys: keycast_core::moderation_dm::moderation_pubkeys().into(),
             server_keys: Keys::generate(),
             tenant_cache,
             bcrypt: bcrypt.clone(),
@@ -159,6 +160,7 @@ async fn exchange(pool: &PgPool, code: &str, verifier: &str) -> Response {
             redirect_uri: Some(REDIRECT_URI.to_string()),
             code_verifier: Some(verifier.to_string()),
             refresh_token: None,
+            device_code: None,
         }),
     )
     .await;

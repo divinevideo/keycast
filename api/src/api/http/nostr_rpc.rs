@@ -234,19 +234,19 @@ async fn nostr_rpc_inner(
     // `sign_event` still reads the row, because the verified_minor gate below
     // depends on it, but is not refused on account status (keycast#373).
     let needs_status_check = !matches!(req.method.as_str(), "get_public_key");
-    let verified_minor = if needs_status_check {
-        let deny_when_restricted = req.method.as_str() != "sign_event";
+    let gate = if needs_status_check {
         check_user_status_active(
             &auth_state.state.account_status_cache,
             pool,
             &handler.user_pubkey_hex(),
             tenant_id,
-            deny_when_restricted,
+            restricted_policy_for_method(req.method.as_str()),
         )
         .await?
     } else {
-        false
+        AccountGate::default()
     };
+    let verified_minor = gate.verified_minor;
 
     // Dispatch based on method - all permission checks use cached data (no DB hits)
     let result = match req.method.as_str() {
@@ -354,7 +354,12 @@ async fn nostr_rpc_inner(
             // Server does BOTH gift-wrap decrypt layers internally, so the client
             // makes one call per page instead of 2 sequential RPCs per message.
             let operation_timer = HttpRpcOperationTimer::start(&req.method);
-            let results = unwrap_gift_wrap_batch(&handler, &req.params).await;
+            // A restricted account gets only its conversation with moderation;
+            // every other slot becomes an opaque `not_allowed`.
+            let restricted = gate
+                .restricted
+                .then_some(&*auth_state.state.moderation_pubkeys);
+            let results = unwrap_gift_wrap_batch(&handler, &req.params, restricted).await;
             operation_timer.finish(batch_operation_outcome(&results));
 
             // One coalesced activity log for the whole batch (per-request semantics).
@@ -382,6 +387,17 @@ async fn nostr_rpc_inner(
             // handler primitives still recheck validity at each operation.
             if !handler.is_valid() {
                 return Err(RpcError::Auth(AuthError::InvalidToken));
+            }
+
+            // A restricted account may only send a plain reply to moderation.
+            // Checked for the whole request before any encryption.
+            if gate.restricted {
+                enforce_restricted_dm_send(
+                    &handler,
+                    &auth_state.state.moderation_pubkeys,
+                    &batch.rumor,
+                    &batch.recipients,
+                )?;
             }
 
             if verified_minor {
@@ -565,6 +581,34 @@ fn batch_operation_outcome(results: &[JsonValue]) -> &'static str {
     }
 }
 
+/// How a non-active (suspended/banned) account is treated for a given method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestrictedPolicy {
+    /// Refuse with 403 "Account restricted".
+    Deny,
+    /// Let `sign_event` through (keycast#373).
+    AllowSign,
+    /// Let the NIP-17 batch methods through; the call site filters on
+    /// `AccountGate::restricted`.
+    AllowModerationDm,
+}
+
+/// Result of the per-request account check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AccountGate {
+    verified_minor: bool,
+    /// The account is suspended or banned (only reachable when the policy allowed it).
+    restricted: bool,
+}
+
+fn restricted_policy_for_method(method: &str) -> RestrictedPolicy {
+    match method {
+        "sign_event" => RestrictedPolicy::AllowSign,
+        "nip17_unwrap_batch" | "nip17_wrap_batch" => RestrictedPolicy::AllowModerationDm,
+        _ => RestrictedPolicy::Deny,
+    }
+}
+
 /// Read the account gate state before a mutating operation.
 ///
 /// Cache misses query Postgres and fail closed. Concurrent misses for one account
@@ -572,22 +616,25 @@ fn batch_operation_outcome(results: &[JsonValue]) -> &'static str {
 /// current entry after commit. A load that started before invalidation can still
 /// repopulate its result, so concurrent local writes and changes made on another
 /// instance both remain bounded by [`crate::state::ACCOUNT_STATUS_CACHE_TTL`].
-/// Returns the account's `verified_minor` flag (same row, no extra query) for
-/// the DM containment gate; a missing user row is a refusal, never a default.
+/// Returns the account's `verified_minor` flag and restricted state (same row, no
+/// extra query) for the DM containment gate; a missing user row is a refusal,
+/// never a default.
 ///
-/// `deny_when_restricted` decides whether a non-active status refuses the call.
-/// It is false for `sign_event` (keycast#373): the row is still read, because the
-/// verified_minor gate depends on it, but a suspended or banned account may still
-/// sign. Signing is how an account proves it is itself and how its holder exports
-/// and republishes elsewhere. Enforcement governs what Divine hosts — the relay
-/// rejects banned authors on write — not whether the identity can act off Divine.
+/// `policy` decides whether a non-active status refuses the call. `Deny` refuses.
+/// `AllowSign` is used for `sign_event` (keycast#373): the row is still read,
+/// because the verified_minor gate depends on it, but a suspended or banned
+/// account may still sign. Signing is how an account proves it is itself and how
+/// its holder exports and republishes elsewhere. Enforcement governs what Divine
+/// hosts (the relay rejects banned authors on write), not whether the identity
+/// can act off Divine. `AllowModerationDm` lets the NIP-17 batch methods through
+/// with `AccountGate::restricted` set so the call site can filter what it returns.
 async fn check_user_status_active(
     cache: &AccountStatusCache,
     pool: &sqlx::PgPool,
     user_pubkey_hex: &str,
     tenant_id: i64,
-    deny_when_restricted: bool,
-) -> Result<bool, RpcError> {
+    policy: RestrictedPolicy,
+) -> Result<AccountGate, RpcError> {
     let status_started = Instant::now();
     METRICS.set_http_rpc_db_pool_state(pool.size(), pool.num_idle() as u32);
     let cache_key = (tenant_id, user_pubkey_hex.to_string());
@@ -631,21 +678,41 @@ async fn check_user_status_active(
         AccountGateState::Present {
             status,
             verified_minor,
-        } if status == "active" => Ok(verified_minor),
+        } if status == "active" => Ok(AccountGate {
+            verified_minor,
+            restricted: false,
+        }),
         AccountGateState::Present {
             status,
             verified_minor,
-        } if !deny_when_restricted => {
-            tracing::info!(
-                event = "rpc.sign_allowed_for_restricted_account",
-                status = %status,
-                "Signing allowed for a restricted account (keycast#373)"
-            );
-            Ok(verified_minor)
-        }
-        AccountGateState::Present { .. } => {
-            Err(RpcError::AccountSuspended("Account restricted".to_string()))
-        }
+        } => match policy {
+            RestrictedPolicy::AllowSign => {
+                tracing::info!(
+                    event = "rpc.sign_allowed_for_restricted_account",
+                    status = %status,
+                    "Signing allowed for a restricted account (keycast#373)"
+                );
+                Ok(AccountGate {
+                    verified_minor,
+                    restricted: true,
+                })
+            }
+            RestrictedPolicy::AllowModerationDm => {
+                // Debug, not info: this fires on every inbox poll.
+                tracing::debug!(
+                    event = "rpc.moderation_dm_allowed_for_restricted_account",
+                    status = %status,
+                    "NIP-17 batch call allowed for a restricted account"
+                );
+                Ok(AccountGate {
+                    verified_minor,
+                    restricted: true,
+                })
+            }
+            RestrictedPolicy::Deny => {
+                Err(RpcError::AccountSuspended("Account restricted".to_string()))
+            }
+        },
         AccountGateState::Missing => Err(RpcError::Auth(AuthError::InvalidToken)),
     };
 
@@ -719,7 +786,7 @@ pub(crate) async fn invalidate_account_status_cache(
     METRICS.set_http_rpc_account_status_cache_size(cache.entry_count());
 }
 
-fn http_rpc_outcome_for_status_check(result: &Result<bool, RpcError>) -> &'static str {
+fn http_rpc_outcome_for_status_check(result: &Result<AccountGate, RpcError>) -> &'static str {
     match result {
         Ok(_) => "success",
         Err(RpcError::Auth(_)) => "auth_error",
@@ -729,9 +796,10 @@ fn http_rpc_outcome_for_status_check(result: &Result<bool, RpcError>) -> &'stati
     }
 }
 
-/// Uniform client-facing message for verified_minor DM gate refusals — matches
-/// the policy-denial message so account state is not leaked through error text.
-const MINOR_DM_DENIED_MSG: &str = "Operation denied by policy";
+/// Uniform client-facing message for DM policy refusals, both the verified_minor
+/// containment gate and the restricted-account send rule. It matches the general
+/// policy-denial message so account state is not leaked through error text.
+const DM_POLICY_DENIED_MSG: &str = "Operation denied by policy";
 
 /// Apply the verified_minor DM containment gate to a sign request
 /// (support-trust-safety#183). The denial detail is logged server-side only.
@@ -748,7 +816,7 @@ fn enforce_minor_dm_sign(
                 reason = %denied,
                 "verified_minor DM sign refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         },
     )
 }
@@ -768,7 +836,7 @@ fn enforce_minor_dm_encrypt(
                 reason = %denied,
                 "verified_minor DM encrypt refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         })
 }
 
@@ -787,8 +855,45 @@ fn enforce_minor_dm_rumor(
                 reason = %denied,
                 "verified_minor NIP-17 rumor refused"
             );
-            RpcError::Auth(AuthError::Forbidden(MINOR_DM_DENIED_MSG.into()))
+            RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
         })
+}
+
+/// Apply the restricted-account rule to a `nip17_wrap_batch` request: the
+/// whole request is refused unless it is a plain reply to moderation
+/// ([`keycast_core::moderation_dm::restricted_may_send`]). A malformed
+/// recipient refuses the whole request too, so no partial wraps are built. The
+/// reason is logged server-side only; the client gets the uniform policy denial.
+fn enforce_restricted_dm_send(
+    handler: &Arc<HttpRpcHandler>,
+    moderation: &[PublicKey],
+    rumor: &UnsignedEvent,
+    recipients: &[Result<PublicKey, ()>],
+) -> Result<(), RpcError> {
+    let parsed: Option<Vec<PublicKey>> = recipients
+        .iter()
+        .map(|recipient| recipient.as_ref().ok().copied())
+        .collect();
+    let decision = match parsed {
+        None => Err("malformed recipient".to_string()),
+        Some(recipients) => keycast_core::moderation_dm::restricted_may_send(
+            moderation,
+            &handler.public_key(),
+            rumor,
+            &recipients,
+        )
+        .map_err(|denied| denied.to_string()),
+    };
+    decision.map_err(|reason| {
+        tracing::warn!(
+            event = "restricted_dm.send_denied",
+            user_pubkey = %handler.user_pubkey_hex(),
+            kind = rumor.kind.as_u16(),
+            reason = %reason,
+            "restricted account NIP-17 send refused"
+        );
+        RpcError::Auth(AuthError::Forbidden(DM_POLICY_DENIED_MSG.into()))
+    })
 }
 
 mod bunker_authorization {
@@ -1652,20 +1757,52 @@ async fn wrap_gift_wrap_batch(
 /// tasks on it and never floods the blocking pool. Results are reassembled by
 /// index, so the response stays positionally aligned with the request (NIP-17
 /// history is ordered) regardless of completion order.
+///
+/// `restricted` is `Some(moderation keys)` for a suspended or banned account. A
+/// slot is then returned only if
+/// [`keycast_core::moderation_dm::restricted_may_read`] admits it, and every
+/// error slot, whatever its cause, becomes `not_allowed`, so a refusal reveals
+/// nothing about the item.
 async fn unwrap_gift_wrap_batch(
     handler: &Arc<HttpRpcHandler>,
     items: &[JsonValue],
+    restricted: Option<&[PublicKey]>,
 ) -> Vec<JsonValue> {
+    let moderation: Option<Arc<[PublicKey]>> = restricted.map(Arc::from);
     let mut set: tokio::task::JoinSet<(usize, JsonValue)> = tokio::task::JoinSet::new();
     for (idx, item) in items.iter().enumerate() {
         let handler = handler.clone();
         let item = item.clone();
+        let moderation = moderation.clone();
         set.spawn(keycast_core::panic_scope::propagate(async move {
             let event: Event = match serde_json::from_value(item) {
                 Ok(e) => e,
                 Err(_) => return (idx, error_slot("invalid_event")),
             };
-            let slot = match handler.nip17_unwrap(event).await {
+            let unwrapped = match handler.nip17_unwrap_with_seal_kind(event).await {
+                // Decrypting self-encrypted content for a restricted session is
+                // safe. The session can already sign a kind 13 seal as itself
+                // (sign_event stays allowed, keycast#373), so the server may open
+                // content the user encrypted to itself. But nothing is returned
+                // unless it is a valid kind 14 rumor in the moderation
+                // conversation, and every other outcome collapses to `not_allowed`.
+                Ok((gift, seal_kind)) => match &moderation {
+                    Some(moderation)
+                        if !keycast_core::moderation_dm::restricted_may_read(
+                            moderation,
+                            &handler.public_key(),
+                            seal_kind,
+                            &gift.sender,
+                            &gift.rumor,
+                        ) =>
+                    {
+                        Err("not_allowed")
+                    }
+                    _ => Ok(gift),
+                },
+                Err(e) => Err(e.code()),
+            };
+            let slot = match unwrapped {
                 Ok(unwrapped) => match serde_json::to_value(&unwrapped.rumor) {
                     Ok(rumor) => serde_json::json!({
                         "rumor": rumor,
@@ -1673,7 +1810,7 @@ async fn unwrap_gift_wrap_batch(
                     }),
                     Err(_) => error_slot("internal"),
                 },
-                Err(e) => error_slot(e.code()),
+                Err(code) => error_slot(code),
             };
             (idx, slot)
         }));
@@ -1686,6 +1823,14 @@ async fn unwrap_gift_wrap_batch(
     while let Some(joined) = set.join_next().await {
         if let Ok((idx, slot)) = joined {
             results[idx] = slot;
+        }
+    }
+    if moderation.is_some() {
+        for slot in results
+            .iter_mut()
+            .filter(|slot| slot.get("error").is_some())
+        {
+            *slot = error_slot("not_allowed");
         }
     }
     results
@@ -2206,7 +2351,7 @@ mod tests {
             senders.push(sender);
         }
 
-        let results = unwrap_gift_wrap_batch(&handler, &items).await;
+        let results = unwrap_gift_wrap_batch(&handler, &items, None).await;
         assert_eq!(results.len(), N, "one ordered slot per input");
 
         for (i, slot) in results.iter().enumerate() {

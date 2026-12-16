@@ -203,6 +203,53 @@ gcloud run services update keycast \
   --project=openvine-co
 ```
 
+### Deploying an existing image from GitHub Actions
+
+`.github/workflows/cloudrun-deploy.yaml` deploys an image that is already in the image repository. It builds nothing. It runs on a `cloudrun-deploy` repository dispatch or a manual run from `main`, and only one run proceeds at a time. It stays inactive until the repository variables listed at the top of the workflow file are set: without them the run stops in its first step and names the missing ones.
+
+| Field | Meaning |
+|---|---|
+| `tag` | Required. Commit SHA tag to deploy, 7 to 40 lowercase hex characters. It must exist in the repository named by `CLOUDRUN_IMAGE_REPOSITORY`. |
+| `expected_current_tag` | Optional. The run stops, changing nothing, unless the revision serving traffic runs this commit. |
+| `skip_migrations` | Optional. Skips the migration job. |
+| `rollback` | Optional, dispatch payload only. Also skips the migration job. |
+| `correlation_id` | Optional. Echoed into the run summary. |
+| `application`, `image`, `environment` | Optional, dispatch payload only. When present they must be `keycast`, `keycast`, and `production`. |
+
+`scripts/cloudrun-deploy.sh` does the work:
+
+1. Reads the request from the GitHub event file and checks every field and variable against a strict pattern.
+2. Reads the service once. The run stops if the service carries a Binary Authorization breakglass annotation (the migration job is checked the same way before it is pinned), a rollout is in progress, traffic is split, a traffic change is pending (tagged routes included), or traffic is pinned to a named revision.
+3. Applies `expected_current_tag` to the revision serving 100% of traffic. It passes when the serving image tag starts with that commit (`<sha>` or the Cloud Build `<sha>-<build-id>` form), or when the tag resolves to the serving digest.
+4. Stops unless the service's last rollout succeeded and its revision is the one serving. After a failed rollout the service can hold settings that never took effect, and writing it back with a new image could put them into service.
+5. Stops if an earlier execution of the migration job has not finished. This applies to runs that skip migrations too.
+6. Resolves `tag` to its digest and uses the digest from then on.
+7. Writes the workflow's migration job back with the image set to that digest and a new execution token, which makes Cloud Run start an execution as part of the same write. Cloud Run rejects the write if the job changed since it was read, so the execution runs exactly the job that was checked. Waits for that execution, then confirms it succeeded and ran that digest. A failed or unfinished migration stops the run before the service is touched.
+8. Replaces the service with the copy read in step 2, changed only in its image. Env vars, secrets, scaling, concurrency, and network and database attachments are sent back exactly as read. The request carries that copy's resource version, so Cloud Run rejects it if anything changed the service after step 2. The guard and the write therefore cannot be separated by another release.
+9. Waits for the rollout, confirms the serving revision runs the requested digest, and requests `/health` and `/healthz/ready` on the service URL, each of which must answer 200. The run fails if anything else changes the service between the update and the end of the health requests.
+
+Setup requirements:
+
+- `CLOUDRUN_MIGRATE_JOB` must name a migration job that only this workflow executes. Create it as a copy of the job `bun run deploy` uses, with its image pinned to a digest. The workflow re-pins the job to each release and leaves it there. It refuses a job whose image is a mutable tag such as `latest`, because pinning the job that `bun run deploy` executes would make that path run old migrations.
+- Images must be published to `CLOUDRUN_IMAGE_REPOSITORY` under a bare commit SHA tag. `bun run deploy` publishes `<sha>-<build-id>` tags, which this workflow cannot select. Roll back to one of those with the commands under [Production rollback](#production-rollback).
+- The values of the repository variables appear in the public run logs. The identity provider must only trust this workflow: restrict it to this repository, the `main` branch, and this workflow file, because other workflows in the repository can also request identity tokens. The `main` check in the workflow file is a convenience, not a security boundary.
+
+Things to know before relying on it:
+
+- After a manual rollback that pins traffic to a named revision, the workflow stops until a person has deployed the wanted image and routed traffic to the latest revision again. It does not undo a pin: the latest ready revision may be the one that was rolled back from.
+- After any failed rollout, including one started by this workflow, the workflow stops until a person has reconciled the service. The earlier revision keeps serving in that state.
+- Revisions that are only reachable through a traffic tag URL keep answering requests on that URL. A migration has to stay compatible with those revisions too, not only with the one serving the main URL.
+- The health requests go to the service URL and do not show which revision answered. For a short time after a rollout, a request can still reach the previous revision. When deploy-time health checks are enabled on the service, Cloud Run waits for the new revision to pass its startup probe before the rollout is ready. Keep them enabled: without them, a ready rollout does not show that the new revision started.
+- The run log and summary show revision names and image digests. They do not show the image reference of the revision found serving.
+- After cancelling a run, or after one times out, look at the migration job's executions before dispatching again. The next run stops if it sees an unfinished execution, but an execution that was being submitted at the moment of cancellation may not be listed yet.
+- Skipping migrations does not make an older image compatible with the current schema. Roll back only to a tag that works with the schema as it is now. A migration that drops or renames a column the older code reads makes that tag unsafe, and the workflow cannot detect that.
+- Roll back with `skip_migrations` or `rollback` set. An older image does not contain the newer migrations, so its migration run fails and stops the deploy.
+- Migrations run before the service update and are not undone. When a later step stops the run, including a service update rejected because something else released first, the schema has already moved. Whatever is serving then has to work with it, so every migration must stay compatible with the revision serving before the deploy. Running the workflow again for the same tag skips the applied migrations.
+- Do not run this workflow and `bun run deploy` at the same time. Each one serialises only its own runs, and both migrate the same database.
+- The run log is public, so output from the migration job commands and API error bodies are not printed. Look in the job execution logs and the service revision logs for the detail.
+- A failed smoke test fails the run and leaves the new revision serving. The workflow never rolls back by itself.
+- The new revision copies the live service configuration. It does not apply settings from `cloudbuild.yaml`, so a change to env vars or flags there still needs `bun run deploy`.
+
 ### Production logs
 
 ```bash
@@ -385,6 +432,125 @@ For a manual pod recycle after config/secret changes:
 ```bash
 kubectl rollout restart deployment/keycast -n identity
 ```
+
+---
+
+## Sign in with Google and Apple (optional)
+
+`POST /api/headless/social-login` (native apps) and the buttons on the hosted login page
+(`POST /api/oauth/social-login`) are off until they are configured; a provider without
+configuration answers `503 PROVIDER_UNAVAILABLE`, the login page shows no button for it, and the
+server starts normally. Both providers stay disabled in the checked-in deployment until an explicit
+cutover. Before the cutover, verify the native and hosted clients, mailbox code delivery (including
+private relay), and Apple grant revocation in a non-production environment. Configure both providers
+and enable them together in a separately authorized deployment. Merging this code does not enable them.
+
+| Variable | Kind | Purpose |
+|----------|------|---------|
+| `KEYCAST_SOCIAL_LOGIN_ENABLED` | plain | Set to `true` only for an intentional enablement; absent or any other value disables both providers |
+| `GOOGLE_CLIENT_IDS` | plain | Comma-separated Google server (web) OAuth client IDs, the accepted `aud` |
+| `GOOGLE_AUTHORIZED_PARTIES` | plain | Comma-separated Google iOS and Android OAuth client IDs, the accepted `azp`. Google stays off unless both Google variables are set |
+| `APPLE_CLIENT_IDS` | plain | Comma-separated app bundle IDs (production and staging), the accepted `aud` |
+| `GOOGLE_WEB_CLIENT_ID` | plain | Login page: the Google web client ID that renders the button, the accepted `aud` (and `azp`). Usually the same value as `GOOGLE_CLIENT_IDS` |
+| `APPLE_SERVICES_ID` | plain | Login page: the Sign in with Apple Services ID, the accepted `aud` |
+| `APPLE_WEB_REDIRECT_URI` | plain | Login page: the Return URL registered for the Services ID, e.g. `https://login.divine.video/api/oauth/authorize`. Apple on the login page stays off unless both Apple web variables are set |
+| `APPLE_ANDROID_SERVICES_ID` | plain | Android app: its own Sign in with Apple Services ID, accepted as `aud` by `POST /api/headless/social-login` only |
+| `APPLE_ANDROID_REDIRECT_URI` | plain | Android app: the Return URL registered for that Services ID, `https://<login domain>/api/headless/social-login/apple/callback` |
+| `APPLE_ANDROID_PACKAGES` | plain | Android app: comma-separated packages the return URL may open, normally only the Play package (`co.openvine.app`). Apple on Android stays off unless all three Android variables are set |
+| `APPLE_TEAM_ID` | plain | Apple Developer team ID, issuer of the code-exchange client secret |
+| `APPLE_KEY_ID` | plain | Key ID of the Sign in with Apple key |
+| `APPLE_PRIVATE_KEY` | secret | Contents of the Sign in with Apple `.p8` key (PKCS#8 PEM; `\n` escapes are accepted) |
+
+The three `APPLE_TEAM_ID` / `APPLE_KEY_ID` / `APPLE_PRIVATE_KEY` variables enable the exchange and
+revocation of Apple grants. Verified grants are encrypted and stored per client in
+`apple_identity_grants`. Account deletion stages them in `apple_grant_revocations`, where the
+cleanup task retries failed revocations for up to seven days. Sign in with Apple works without
+the variables, but automatic revocation requires them.
+
+The endpoints need Redis (`REDIS_URL`) for their replay guard and attempt limiter and fail closed
+without it. Provider keys are fetched from `https://www.googleapis.com/oauth2/v3/certs` and
+`https://appleid.apple.com/auth/keys`, and Apple codes are exchanged at
+`https://appleid.apple.com/auth/token`. Revocation uses `https://appleid.apple.com/auth/revoke`, so
+egress to those hosts must be allowed.
+
+### Console setup for the login page
+
+Google Cloud console, on the web OAuth client whose ID goes into `GOOGLE_WEB_CLIENT_ID`:
+- Authorized JavaScript origins: every login domain that serves `/api/oauth/authorize`, e.g.
+  `https://login.divine.video` (and staging's). Google Identity Services needs no redirect URI for
+  this button.
+- The OAuth consent screen must be External and published, or only test users can sign in.
+
+Apple Developer, Certificates, Identifiers & Profiles:
+- Create a Services ID (`APPLE_SERVICES_ID`) and enable Sign in with Apple on it.
+- Group it with the app's primary App ID, so the website and the app get the same user identifier
+  (`sub`) and the same private relay address, and reach the same Keycast account.
+- Add each login domain (e.g. `login.divine.video`) and its Return URL
+  (`https://login.divine.video/api/oauth/authorize`, the value of `APPLE_WEB_REDIRECT_URI`).
+  Apple's popup only answers a page on the Return URL's origin, so the login page hides the Apple
+  button on any other domain.
+- If Apple asks to verify the domain with a file, it has to be served at
+  `https://<login domain>/.well-known/apple-developer-domain-association.txt`; Keycast does not
+  serve one yet.
+- Register an email source for the private relay service if Keycast's own emails to relay
+  addresses should be delivered; that applies to the apps as well.
+
+For Apple in the Android app, create a second Services ID (`APPLE_ANDROID_SERVICES_ID`, e.g.
+`co.openvine.app.android`) with Sign in with Apple enabled, grouped with the same primary App ID.
+Add the login domain and the Return URL
+`https://login.divine.video/api/headless/social-login/apple/callback`
+(`APPLE_ANDROID_REDIRECT_URI`). A separate ID keeps tokens from the login page and the Android app
+apart; the same Sign in with Apple key exchanges codes for both.
+
+Content Security Policy: Keycast sets none today. A CSP added in front of the login page must allow
+scripts from `https://accounts.google.com/gsi/client` and
+`https://appleid.cdn-apple.com`, frames and styles from `https://accounts.google.com/gsi/`, and
+connections to `https://accounts.google.com/gsi/`. A `Cross-Origin-Opener-Policy` stricter than
+`same-origin-allow-popups` breaks both providers' popups.
+
+## Support database reader (deployment prerequisite)
+
+Before deploying an image containing the `20261110180000_support_reader_column_grants`
+migration, check the role setup on **each target database cluster**, including
+staging, POC and any future GKE production cutover. A role on one cluster does
+not provision it on another. Connect through the migration job's direct database
+path, using its database identity, and inspect:
+
+```sql
+SELECT current_user, rolcreaterole, rolsuper
+FROM pg_roles WHERE rolname = current_user;
+
+SELECT rolname, rolcanlogin, rolsuper, rolcreaterole, rolcreatedb,
+       rolreplication, rolbypassrls
+FROM pg_roles WHERE rolname = 'support_reader';
+```
+
+If `support_reader` is absent, the migration identity must be able to create
+roles. Otherwise a database administrator must provision the `NOLOGIN` role
+before deployment, under separate operational authorization. Database ownership
+and schema/table grants alone do not confer `CREATEROLE`. Do not deploy until
+one of those prerequisites is satisfied: the migration deliberately fails
+rather than silently omitting the reader's privilege boundary. In GKE that
+failure stops the migration hook before the Deployment rolls; in Cloud Run it
+stops the migration job before the serving rollout.
+
+An existing `support_reader` must have no login, elevated role attributes,
+ownership or table-level grants, and must not itself be a member of any other
+role. A support login may be a member of `support_reader`. The migration preserves
+an existing role; it does not repair broader privileges. It grants schema usage and explicit
+column reads, excludes the classified secret columns, and revokes schema creation
+from `PUBLIC`. It also checks the reader's effective schema creation privilege and
+stops if that privilege remains: a successful `REVOKE` statement alone does not
+prove the migration identity was able to remove it. In that case, a schema owner
+must remove the privilege under separate operational authorization before deployment.
+New columns remain unreadable until explicitly classified by a
+later migration; the integration test enforces that classification.
+
+This migration does not create a support login, grant membership to a login,
+configure IAM or enable a support SQL tool. Those are separate operational steps.
+Provisioning and verifying this role is required again on a new cluster during
+cutover; successful validation on a local database is not proof of deployment
+readiness elsewhere.
 
 ---
 

@@ -6,13 +6,14 @@ use axum::{
     async_trait,
     extract::{FromRequest, Query, Request, State},
     http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
-    Form, Json, RequestExt,
+    response::{AppendHeaders, Html, IntoResponse, Redirect, Response},
+    Extension, Form, Json, RequestExt,
 };
 use base64::Engine;
 use chrono::{Duration, Utc};
 use keycast_core::bcrypt_admission::{BcryptAdmissionError, BcryptOperation, BcryptWorkload};
 use keycast_core::metrics::METRICS;
+use keycast_core::password_policy::{validate_new_password, PasswordPolicyError};
 use keycast_core::repositories::{
     CreateOAuthAuthorizationParams, OAuthAuthorizationRepository, OAuthCodeData,
     OAuthCodeRepository, PersonalKeysRepository, PolicyRepository, RefreshTokenRepository,
@@ -34,8 +35,11 @@ use super::auth::{
     LOGIN_RATE_LIMIT_MESSAGE, TOO_MANY_ATTEMPTS_CODE,
 };
 use super::html_safety::{escape_attr, escape_html, js_string_literal};
+use super::social_login::login_page_social_config;
+use super::social_login_page;
 use crate::brand::BRAND_NAME;
 use crate::login_attempt_limiter::{LoginAttemptAdmission, LoginAttemptLimiter};
+use crate::social_identity::SocialLoginProviders;
 
 /// Generate a 256-bit random authorization handle (64 hex characters)
 /// Used for silent re-authentication in OAuth flows
@@ -274,12 +278,13 @@ pub struct ApproveRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct TokenRequest {
-    pub grant_type: Option<String>, // "authorization_code" or "refresh_token"
-    pub code: Option<String>,       // For authorization_code grant
+    pub grant_type: Option<String>,
+    pub code: Option<String>, // For authorization_code grant
     pub client_id: String,
     pub redirect_uri: Option<String>, // For authorization_code grant
     pub code_verifier: Option<String>, // For PKCE (authorization_code grant)
     pub refresh_token: Option<String>, // For refresh_token grant
+    pub device_code: Option<String>,  // For the RFC 8628 device grant
 }
 
 pub struct TokenRequestBody(pub TokenRequest);
@@ -401,6 +406,7 @@ pub struct TokenResponse {
 
 #[derive(Debug)]
 pub enum OAuthError {
+    WeakPassword(PasswordPolicyError),
     Unauthorized,
     InvalidEmail,
     InvalidRequest(String),
@@ -421,9 +427,10 @@ impl OAuthError {
     fn status_code(&self) -> StatusCode {
         match self {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::InvalidEmail | Self::InvalidRequest(_) | Self::InvalidGrant(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::WeakPassword(_)
+            | Self::InvalidEmail
+            | Self::InvalidRequest(_)
+            | Self::InvalidGrant(_) => StatusCode::BAD_REQUEST,
             Self::Database(_) | Self::Encryption(_) | Self::ServiceUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
@@ -436,6 +443,13 @@ impl OAuthError {
 impl IntoResponse for OAuthError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
+            OAuthError::WeakPassword(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": error.message(), "code": error.code()})),
+                )
+                    .into_response();
+            }
             OAuthError::Unauthorized => (
                 StatusCode::UNAUTHORIZED,
                 "Invalid email or password. Please check your credentials and try again."
@@ -707,6 +721,7 @@ pub async fn auth_status(
 pub async fn authorize_get(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
+    Extension(social_providers): Extension<Arc<SocialLoginProviders>>,
     headers: HeaderMap,
     Query(params): Query<AuthorizeRequest>,
 ) -> Result<Response, OAuthError> {
@@ -991,6 +1006,13 @@ pub async fn authorize_get(
     };
 
     let chooser_confirmed = params.screen.as_deref() == Some("consent");
+    // "Continue with Apple / Google" on the login form. Not offered when the client brings its
+    // own key (byok_pubkey): those accounts are created with that key, not a fresh one.
+    let social = if user_pubkey.is_none() && !has_byok_pubkey {
+        login_page_social_config(&social_providers, &headers)
+    } else {
+        None
+    };
 
     let html = if let Some(pubkey) = user_pubkey {
         // Convert pubkey to npub for display
@@ -2030,6 +2052,7 @@ pub async fn authorize_get(
             margin-top: 0.375rem;
             line-height: 1.4;
         }}
+{social_styles}
         /* Mobile: reduce padding for more working area */
         @media (max-width: 480px) {{
             body {{
@@ -2089,7 +2112,7 @@ pub async fn authorize_get(
                 <p>We've sent a verification link to <strong id="verification_email"></strong></p>
                 <p class="verification_subtext">Click the link in the email to verify your account and complete sign up. After verification, you'll be redirected back to the app.</p>
             </div>
-
+{social_section}
             <div id="login_view" class="form_view">
                 <form onsubmit="handleLogin(event)">
                     <div class="form_group">
@@ -2239,6 +2262,8 @@ pub async fn authorize_get(
             // Hide forms and show verification notice
             document.getElementById('login_view').classList.remove('active');
             document.getElementById('register_view').classList.remove('active');
+            const socialSignin = document.getElementById('social_signin');
+            if (socialSignin) socialSignin.hidden = true;
             hideError();
 
             const notice = document.getElementById('verification_notice');
@@ -2433,7 +2458,7 @@ pub async fn authorize_get(
                 showError('Request failed: ' + e.message);
             }}
         }}
-    </script>
+    </script>{social_scripts}
 </body>
 </html>
         "#,
@@ -2459,22 +2484,43 @@ pub async fn authorize_get(
             register_confirmation_toggle =
                 password_visibility_toggle_html("register_password-confirm"),
             register_nsec_toggle = password_visibility_toggle_html("register_nsec"),
+            social_styles = if social.is_some() {
+                social_login_page::STYLES
+            } else {
+                ""
+            },
+            social_section = social
+                .as_ref()
+                .map(social_login_page::section_html)
+                .unwrap_or_default(),
+            social_scripts = social
+                .as_ref()
+                .map(social_login_page::scripts)
+                .unwrap_or_default(),
             brand = BRAND_NAME,
         )
     };
 
+    let mut cookies = Vec::new();
     // If we detected a stale cookie, clear it
     if clear_cookie {
-        let clear_cookie_header =
-            "keycast_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
-        Ok((
-            [(axum::http::header::SET_COOKIE, clear_cookie_header)],
-            Html(html),
-        )
-            .into_response())
-    } else {
-        Ok(Html(html).into_response())
+        cookies.push(
+            "keycast_session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0".to_string(),
+        );
     }
+    // The raw nonce behind the Google and Apple buttons stays in an HttpOnly cookie.
+    if let Some(social) = social {
+        cookies.push(social.nonce_cookie);
+    }
+    Ok((
+        AppendHeaders(
+            cookies
+                .into_iter()
+                .map(|cookie| (axum::http::header::SET_COOKIE, cookie)),
+        ),
+        Html(html),
+    )
+        .into_response())
 }
 
 /// POST /oauth/authorize
@@ -2547,7 +2593,7 @@ pub async fn authorize_post(
 /// POST /oauth/token
 /// Exchange authorization code or refresh token for access tokens
 /// This is the standard OAuth 2.0 token endpoint for third-party apps
-/// Supports: authorization_code (default), refresh_token
+/// Supports authorization_code (default), refresh_token, and the RFC 8628 device grant.
 pub async fn token(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
@@ -2561,9 +2607,35 @@ pub async fn token(
         "authorization_code" => {
             handle_authorization_code_grant(tenant_id, auth_state, email_sender, req).await
         }
-        "refresh_token" => handle_refresh_token_grant(tenant_id, auth_state, req).await,
+        "refresh_token" => {
+            if let Some(refresh) = req
+                .refresh_token
+                .as_deref()
+                .filter(|refresh| refresh.starts_with(super::oauth_device::REFRESH_PREFIX))
+            {
+                return Ok(super::oauth_device::refresh(
+                    tenant_id,
+                    auth_state,
+                    &req.client_id,
+                    refresh,
+                )
+                .await
+                .into_response());
+            }
+            handle_refresh_token_grant(tenant_id, auth_state, req).await
+        }
+        keycast_core::repositories::oauth_device::DEVICE_GRANT_TYPE => {
+            Ok(super::oauth_device::exchange(
+                tenant_id,
+                auth_state,
+                &req.client_id,
+                req.device_code.as_deref(),
+            )
+            .await
+            .into_response())
+        }
         _ => Err(OAuthError::InvalidRequest(format!(
-            "Invalid grant_type '{}'. Supported: authorization_code, refresh_token.",
+            "Invalid grant_type '{}'. Supported: authorization_code, refresh_token, device_code.",
             grant_type
         ))),
     }
@@ -3990,6 +4062,7 @@ pub async fn oauth_register(
     let tenant_id = tenant.0.id;
 
     req.email = normalize_registration_email(&req.email).map_err(|_| OAuthError::InvalidEmail)?;
+    validate_new_password(&req.password).map_err(OAuthError::WeakPassword)?;
 
     tracing::info!(
         "OAuth popup registration for email: {} in tenant: {}, nsec: {}, pubkey: {}, client_id: {}",
@@ -5044,6 +5117,7 @@ mod tests {
                 signer_handlers: None,
                 http_handler_cache: crate::handlers::http_rpc_handler::new_http_handler_cache(),
                 account_status_cache: crate::state::new_account_status_cache(),
+                moderation_pubkeys: keycast_core::moderation_dm::moderation_pubkeys().into(),
                 server_keys: Keys::generate(),
                 tenant_cache,
                 bcrypt,
@@ -5146,6 +5220,7 @@ mod tests {
                 redirect_uri: None,
                 code_verifier: None,
                 refresh_token: None,
+                device_code: None,
             },
         )
         .await;
@@ -5211,6 +5286,7 @@ mod tests {
                 redirect_uri: None,
                 code_verifier: None,
                 refresh_token: Some("raw-refresh-token-sentinel".to_string()),
+                device_code: None,
             },
         )
         .await;

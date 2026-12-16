@@ -95,6 +95,7 @@ async fn create_test_auth_state(pool: PgPool) -> keycast_api::api::http::routes:
             signer_handlers: None,
             http_handler_cache: new_http_handler_cache(),
             account_status_cache: keycast_api::state::new_account_status_cache(),
+            moderation_pubkeys: keycast_core::moderation_dm::moderation_pubkeys().into(),
             server_keys: Keys::generate(),
             tenant_cache,
             bcrypt: bcrypt.clone(),

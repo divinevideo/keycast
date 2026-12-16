@@ -15,6 +15,7 @@ pub mod html_safety;
 pub mod metrics;
 pub mod nostr_rpc;
 pub mod oauth;
+pub mod oauth_device;
 pub mod og_diviner;
 pub mod openid_configuration;
 pub mod policies;
@@ -23,6 +24,8 @@ pub mod retention;
 pub mod routes;
 pub mod service_deletion;
 pub mod service_provisioning;
+pub mod social_login;
+pub mod social_login_page;
 pub mod teams;
 
 pub use routes::*;

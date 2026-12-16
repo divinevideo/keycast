@@ -83,6 +83,7 @@ fn create_test_auth_state(pool: PgPool) -> (AuthState, JoinHandle<()>) {
             signer_handlers: None,
             http_handler_cache: new_http_handler_cache(),
             account_status_cache: keycast_api::state::new_account_status_cache(),
+            moderation_pubkeys: keycast_core::moderation_dm::moderation_pubkeys().into(),
             server_keys: Keys::generate(),
             tenant_cache,
             bcrypt: bcrypt.clone(),
@@ -191,6 +192,7 @@ async fn refresh_for_tenant(
             redirect_uri: None,
             code_verifier: None,
             refresh_token: Some(refresh_token.to_string()),
+            device_code: None,
         }),
     )
     .await;
@@ -434,6 +436,7 @@ async fn challenge_authorization_code_exchange_rejects_invalid_permission_displa
                 redirect_uri: Some("https://app.example/callback".into()),
                 code_verifier: None,
                 refresh_token: None,
+                device_code: None,
             }),
         )
         .await;
