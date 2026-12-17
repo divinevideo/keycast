@@ -1,24 +1,56 @@
 #!/usr/bin/env bash
 # Fake curl for cloudrun-deploy-test.sh.
 #
-# A GET is a smoke test: the URL is logged and the exit code is as told.
-# A PUT is a Cloud Run service or job replace. Like the real API it answers
-# 409 unless the body carries the resource's current metadata.resourceVersion.
-# Arguments are logged so the test can check that no token reaches them.
+# A GET is a health check: the URL is logged and the status is as told.
+# A PUT replaces the keycast service or the keycast-migrate job. Like the real
+# API it answers 409 unless the body carries the resource's current
+# metadata.resourceVersion. A job PUT with spec.runExecutionToken starts the
+# execution keycast-migrate-<token>, which runs the job's container at once
+# (run-job-container) unless told otherwise.
+# Arguments are logged so the test can check that no token reaches them; the
+# token must arrive in a --config file or on standard input.
+#
+# Fake knobs (environment):
+#   FAKE_SMOKE_STATUS     status of every GET (default 200)
+#   FAKE_DEPLOYED_DIGEST  digest the new service revision ends up running
+#   FAKE_ROLLOUT_FAILS    1: the new service revision does not become ready
+#   FAKE_REPLACE_STATUS   lost: the service write applies but no answer comes back
+#   FAKE_MOVE_SERVICE_BEFORE_PUT  file the service becomes just before the write
+#   FAKE_JOB_PUT_STATUS   for the launching job write: lost: it applies but no
+#                         answer comes back; a status code: it is refused with it
+#   FAKE_JOB_ACTIVATE_STATUS  the same, for the write that only installs the guard
+#   FAKE_MOVE_JOB_BEFORE_PUT  1: the job changes just before the first write
+#   FAKE_JOB_NOT_READY    1: Cloud Run never reports the job update as observed
+#   FAKE_LEGACY_BUILD_DURING_ACTIVATION  1: an older pipeline's build is queued
+#                         right after the guard is installed
+#   FAKE_EXECUTION_DURING_ACTIVATION     1: an unfinished execution appears then
+#   FAKE_LEGACY_EXECUTE_AFTER_ACTIVATION 1: an older build is queued and runs
+#                         `gcloud run jobs execute keycast-migrate --wait` then
+#   FAKE_MOVE_JOB_AFTER_ACTIVATION       1: the job changes again then
+#   FAKE_JOB_AFTER_ACTIVATION  no-rv | breakglass: the job then reads back
+#                         without a resource version, or with breakglass
+#   FAKE_TAGS_LOST        1: tagged routes vanish from the deployed service
+#   FAKE_EXECUTION        run (default: the container runs) | failed | pending
+#   FAKE_EXECUTION_IMAGE  image the started execution reports it ran
+#   FAKE_EXECUTION_TAMPER 1: the execution runs and reports a no-op command
+#   FAKE_MIGRATE_EXIT     exit status of the stand-in for /app/keycast
 set -euo pipefail
 
 state=${FAKE_STATE:?}
+fixtures=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 printf '%s\n' "$*" >>"$state/curl-args.log"
 
 method=GET
 body=""
 output=/dev/null
+config=""
 url=${!#}
 while (($# > 0)); do
 	case "$1" in
 	--request) method=$2 ;;
 	--data-binary) body=${2#@} ;;
 	--output) output=$2 ;;
+	--config) config=$2 ;;
 	esac
 	shift
 done
@@ -29,89 +61,181 @@ if [[ "$method" != PUT ]]; then
 	exit 0
 fi
 
-if [[ "$url" == */jobs/* ]]; then
-	printf '%s\n' "$url" >"$state/job-put-url"
-	cp "$body" "$state/job-put-body.json"
-	generation=$(cat "$state/job-generation")
-	if [[ $(jq -r '.metadata.resourceVersion' "$body") != "job-$generation" ]]; then
-		echo '{"error": {"code": 409, "message": "PRIVATE-DETAIL"}}' >"$output"
-		printf '409'
-		exit 0
-	fi
-	if [[ "${FAKE_JOB_PUT_STATUS:-200}" =~ ^[0-9]+$ && "${FAKE_JOB_PUT_STATUS:-200}" != 200 ]]; then
-		echo '{"error": {"message": "PRIVATE-DETAIL"}}' >"$output"
-		printf '%s' "$FAKE_JOB_PUT_STATUS"
-		exit 0
-	fi
-	image=$(jq -r '.spec.template.spec.template.spec.containers[0].image' "$body")
-	printf '%s\n' "$image" >"$state/job-image"
-	echo $((generation + 1)) >"$state/job-generation"
-	jq --argjson generation "$((generation + 1))" '.metadata.generation = $generation' "$body" >"$output"
+if [[ "$config" == - ]]; then
+	config=/dev/stdin
+fi
+if [[ -n "$config" ]] && grep -Fxq 'header = "Authorization: Bearer fake-access-token"' "$config"; then
+	echo authorized >>"$state/curl-auth.log"
+else
+	printf '401'
+	exit 0
+fi
 
-	# Something else changes the service while the migration runs.
-	if [[ "${FAKE_CHANGE_AFTER_GUARD:-}" == 1 ]]; then
-		jq '.metadata.resourceVersion = "changed-elsewhere" | .metadata.generation += 1
-			| .status.observedGeneration += 1' "$state/service.json" >"$state/service.tmp"
-		mv "$state/service.tmp" "$state/service.json"
-	fi
+reject() {
+	echo '{"error": {"code": '"$1"', "message": "PRIVATE-DETAIL"}}' >"$output"
+	printf '%s' "$1"
+	exit 0
+}
 
-	# A new runExecutionToken starts an execution of the job as just written.
+# start_execution NAME: the execution of the job as just written. Its
+# container really runs (see run-job-container) unless it is told to stay
+# pending or fail; FAKE_EXECUTION_TAMPER makes it run, and report, a no-op
+# command instead of the job's.
+start_execution() {
+	local name=$1 job="$state/job.json" done_at="2026-12-12T00:00:00Z" completed=True
+
+	if [[ "${FAKE_EXECUTION_TAMPER:-}" == 1 ]]; then
+		jq '.spec.template.spec.template.spec.containers[0] |= (.command = ["/bin/sh"] | .args = ["-c", "exit 0"])' \
+			"$state/job.json" >"$state/tampered-job.json"
+		job="$state/tampered-job.json"
+	fi
+	case "${FAKE_EXECUTION:-run}" in
+	failed) completed=False ;;
+	pending) done_at="" completed=Unknown ;;
+	*) "$fixtures/run-job-container" "$job" "$name" || completed=False ;;
+	esac
+	jq --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-}" --arg finished "$done_at" --arg completed "$completed" '{
+		metadata: {name: $name},
+		spec: {template: {spec: {containers: [.spec.template.spec.template.spec.containers[0]
+			| if $image == "" then . else .image = $image end]}}},
+		status: ({conditions: [{type: "Completed", status: $completed}]}
+			+ (if $finished == "" then {} else {completionTime: $finished} end))
+	}' "$job" >"$state/executions/$name.json"
+}
+
+# legacy_build: a build from an older pipeline is now queued.
+legacy_build() {
+	jq '. + [{id: "legacy-build", status: "QUEUED",
+		images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' "$state/ongoing.json" >"$state/ongoing.tmp"
+	mv "$state/ongoing.tmp" "$state/ongoing.json"
+}
+
+# A job PUT with spec.runExecutionToken launches; one without only updates
+# the job. Their bodies are kept as job-put-body.json and
+# job-activate-body.json. After an update Cloud Run reports the new
+# generation as observed and Ready, unless FAKE_JOB_NOT_READY.
+put_job() {
+	local token kind status
+
+	if [[ "${FAKE_MOVE_JOB_BEFORE_PUT:-}" == 1 ]]; then
+		jq '.metadata.resourceVersion = "job-rv-moved"' "$state/job.json" >"$state/job.tmp"
+		mv "$state/job.tmp" "$state/job.json"
+	fi
 	token=$(jq -r '.spec.runExecutionToken // ""' "$body")
-	if [[ -n "$token" && "${FAKE_MIGRATE_RESULT:-True}" != missing ]]; then
-		jq -n --arg image "${FAKE_EXECUTED_IMAGE:-$image}" --arg result "${FAKE_MIGRATE_RESULT:-True}" '{
-			spec: {template: {spec: {containers: [{image: $image}]}}},
-			status: (if $result == "running" then {runningCount: 1}
-				else {completionTime: "2026-01-01T00:00:00Z", conditions: [{type: "Completed", status: $result, message: "PRIVATE-DETAIL"}]} end)
-		}' >"$state/executions/keycast-migrate-$token"
+	if [[ -n "$token" ]]; then
+		kind=launch status=${FAKE_JOB_PUT_STATUS:-}
+		cp "$body" "$state/job-put-body.json"
+	else
+		kind=activate status=${FAKE_JOB_ACTIVATE_STATUS:-}
+		cp "$body" "$state/job-activate-body.json"
 	fi
-	# The write was applied and the execution started, but the answer is lost.
-	if [[ "${FAKE_JOB_PUT_STATUS:-200}" == lost ]]; then
-		: >"$output"
+	case "$status" in
+	[0-9][0-9][0-9]) reject "$status" ;;
+	esac
+	if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/job.json") ]]; then
+		reject 409
+	fi
+
+	jq --slurpfile body "$body" --arg ready "$([[ "${FAKE_JOB_NOT_READY:-}" == 1 ]] && echo 0 || echo 1)" '
+		.spec = $body[0].spec | .metadata.generation += 1
+		| .metadata.resourceVersion = "job-rv-\(.metadata.generation)"
+		| if $ready == "1" then .status.observedGeneration = .metadata.generation
+			| .status.conditions = [{type: "Ready", status: "True"}] else . end' \
+		"$state/job.json" >"$state/job.tmp"
+	mv "$state/job.tmp" "$state/job.json"
+	if [[ "$kind" == launch ]]; then
+		start_execution "keycast-migrate-$token"
+	fi
+	cp "$state/job.json" "$output"
+
+	if [[ "$kind" == activate ]]; then
+		# Things that happen once the guard is in place.
+		if [[ "${FAKE_LEGACY_BUILD_DURING_ACTIVATION:-}" == 1 ]]; then
+			legacy_build
+		fi
+		if [[ "${FAKE_EXECUTION_DURING_ACTIVATION:-}" == 1 ]]; then
+			jq -n '{metadata: {name: "keycast-migrate-manual"}, status: {}}' >"$state/executions/keycast-migrate-manual.json"
+		fi
+		if [[ "${FAKE_LEGACY_EXECUTE_AFTER_ACTIVATION:-}" == 1 ]]; then
+			legacy_build
+			gcloud run jobs execute keycast-migrate --region=us-central1 --project=openvine-co --wait \
+				>"$state/legacy-execute.log" 2>&1 && echo 0 >"$state/legacy-execute.status" ||
+				echo 1 >"$state/legacy-execute.status"
+		fi
+		case "${FAKE_JOB_AFTER_ACTIVATION:-}" in
+		no-rv) jq 'del(.metadata.resourceVersion)' "$state/job.json" >"$state/job.tmp" && mv "$state/job.tmp" "$state/job.json" ;;
+		breakglass) jq '.spec.template.metadata.annotations["run.googleapis.com/binary-authorization-breakglass"] = "x"' \
+			"$state/job.json" >"$state/job.tmp" && mv "$state/job.tmp" "$state/job.json" ;;
+		esac
+		if [[ "${FAKE_MOVE_JOB_AFTER_ACTIVATION:-}" == 1 ]]; then
+			jq '.metadata.resourceVersion = "job-rv-moved" | .metadata.generation += 1
+				| .status.observedGeneration = .metadata.generation' "$state/job.json" >"$state/job.tmp"
+			mv "$state/job.tmp" "$state/job.json"
+		fi
+	fi
+	if [[ "$status" == lost ]]; then
 		printf '000'
 		exit 28
 	fi
 	printf '200'
-	exit 0
-fi
+}
 
-printf '%s\n' "$url" >"$state/put-url"
-cp "$body" "$state/put-body.json"
+put_service() {
+	local generation revision image digest
 
-if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/service.json") ]]; then
-	echo '{"error": {"code": 409, "message": "Conflict"}}' >"$output"
-	printf '409'
-	exit 0
-fi
+	# Something else changes the service between the run's read and this write.
+	if [[ -n "${FAKE_MOVE_SERVICE_BEFORE_PUT:-}" ]]; then
+		cp "$FAKE_MOVE_SERVICE_BEFORE_PUT" "$state/service.json"
+	fi
+	cp "$body" "$state/put-body.json"
+	if [[ $(jq -r '.metadata.resourceVersion' "$body") != $(jq -r '.metadata.resourceVersion' "$state/service.json") ]]; then
+		reject 409
+	fi
 
-image=$(jq -r '.spec.template.spec.containers[0].image' "$body")
-digest=${FAKE_DEPLOYED_DIGEST:-${image##*@}}
-jq --arg digest "repo@$digest" \
-	'{metadata: {annotations: (.spec.template.metadata.annotations // {})}, spec: .spec.template.spec, status: {imageDigest: $digest}}' \
-	"$body" >"$state/revisions/keycast-new"
-service_url=$(jq -r '.status.url' "$state/service.json")
-jq --arg ready "${FAKE_ROLLOUT_READY:-True}" --arg url "$service_url" '
-	.metadata.generation += 1
-	| .metadata.resourceVersion = "after-replace"
-	| .status = {
-		observedGeneration: .metadata.generation,
-		url: $url,
-		conditions: [{type: "Ready", status: $ready, reason: "FakeReason", message: "PRIVATE-DETAIL"}],
-		latestCreatedRevisionName: "keycast-new",
-		latestReadyRevisionName: "keycast-new",
-		traffic: [.spec.traffic[] | if .latestRevision then . + {revisionName: "keycast-new"} else . end]
-	}' "$body" >"$state/service.json"
-cp "$state/service.json" "$output"
-if [[ "${FAKE_SUPERSEDE_AFTER_REPLACE:-}" == 1 ]]; then
-	jq '.metadata.generation += 1 | .status.observedGeneration += 1' "$output" >"$state/service.json"
-fi
-if [[ "${FAKE_REPLACE_STATUS:-200}" == lost ]]; then
-	printf '000'
-	exit 28
-fi
-# The write was applied, but the answer is cut short.
-if [[ "${FAKE_REPLACE_STATUS:-200}" == truncated ]]; then
-	echo '{"metadata": {"gener' >"$output"
+	generation=$(($(jq '.metadata.generation' "$state/service.json") + 1))
+	revision="keycast-put-$generation"
+	image=$(jq -r '.spec.template.spec.containers[0].image' "$body")
+	digest=${FAKE_DEPLOYED_DIGEST:-${image##*@}}
+	jq -n --arg name "$revision" --arg image "$image" --arg digest "$digest" '{
+		metadata: {name: $name, creationTimestamp: "2026-12-12T00:00:00Z"},
+		spec: {containers: [{image: $image}]},
+		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
+			conditions: [{type: "Ready", status: "True"}]}
+	}' >"$state/revisions/$revision.json"
+	jq --slurpfile body "$body" --arg revision "$revision" --arg fails "${FAKE_ROLLOUT_FAILS:-}" --arg lose_tags "${FAKE_TAGS_LOST:-}" '
+		.metadata.generation += 1
+		| .metadata.resourceVersion = "after-replace"
+		| .spec = $body[0].spec
+		| .status.observedGeneration = .metadata.generation
+		| .status.latestCreatedRevisionName = $revision
+		| if $fails == "1" then
+			.status.conditions = [{type: "Ready", status: "False"}]
+		else
+			.status.latestReadyRevisionName = $revision
+			| .status.traffic = [$body[0].spec.traffic[] | if .latestRevision then . + {revisionName: $revision} else . end
+				| if $lose_tags == "1" and .tag then empty else . end]
+		end
+	' "$state/service.json" >"$state/service.tmp"
+	mv "$state/service.tmp" "$state/service.json"
+	cp "$state/service.json" "$output"
+	if [[ "${FAKE_REPLACE_STATUS:-200}" == lost ]]; then
+		printf '000'
+		exit 28
+	fi
 	printf '200'
-	exit 0
-fi
-printf '%s' "${FAKE_REPLACE_STATUS:-200}"
+}
+
+case "$url" in
+https://us-central1-run.googleapis.com/apis/serving.knative.dev/v1/namespaces/openvine-co/services/keycast)
+	printf '%s\n' "$url" >"$state/put-url"
+	put_service
+	;;
+https://us-central1-run.googleapis.com/apis/run.googleapis.com/v1/namespaces/openvine-co/jobs/keycast-migrate)
+	printf '%s\n' "$url" >"$state/job-put-url"
+	put_job
+	;;
+*)
+	echo "fake curl: unexpected PUT" >&2
+	exit 64
+	;;
+esac

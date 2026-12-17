@@ -19,44 +19,30 @@ steps:
       - 'push'
       - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}'
 
-  - name: 'gcr.io/cloud-builders/docker'
-    args:
-      - 'push'
-      - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
-
-  # Run database migrations via the keycast-migrate Cloud Run Job.
-  # Runs AFTER build+push so the job pulls the freshly-pushed :latest, ensuring
-  # its embedded migrations match what the new Cloud Run revision will run.
-  # The job runs ./keycast --migrate (sqlx::migrate!) as service account
-  # keycast-migrator@openvine-co.iam.gsa.com, connecting to keycast-db-east via
-  # Cloud SQL Auth Proxy + IAM auth. sqlx tracks applied versions in the
-  # _sqlx_migrations table and uses an advisory lock; safe to invoke on every
-  # deploy. --wait blocks until the execution completes; non-zero exit fails
-  # this step, which prevents the deploy step from running with stale schema.
+  # The release runs in three steps of scripts/cloudrun-release.py, all bound
+  # to this build's image by digest and to the service's
+  # metadata.resourceVersion that `bun run deploy` captured before submitting
+  # (_SERVICE_RESOURCE_VERSION). A build submitted any other way stops in the
+  # plan step. See docs/DEPLOYMENT.md.
+  #
+  # plan: resolves the digest of the <commit>-<build id> tag pushed above,
+  # renders the service with `gcloud beta run deploy --dry-run` and the flags
+  # below, checks it, and writes it to .keycast-release/plan.json. Changes
+  # nothing. Fails if the service moved since the capture, if a rollout is in
+  # progress, if keycast-migrate is not a job this pipeline pins, or if one of
+  # its executions is unfinished. The deploy flags set no IAM: the service
+  # keeps its existing invoker bindings, including public access.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    id: 'run-migrations'
-    entrypoint: gcloud
+    id: 'plan'
+    entrypoint: python3
     args:
-      - 'run'
-      - 'jobs'
-      - 'execute'
-      - 'keycast-migrate'
-      - '--region=us-central1'
-      - '--project=openvine-co'
-      - '--wait'
-
-  # Deploy to Cloud Run with hashring-enabled horizontal scaling
-  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    entrypoint: gcloud
-    args:
-      - 'beta'
-      - 'run'
-      - 'deploy'
-      - 'keycast'
-      - '--image=us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}'
-      - '--region=us-central1'
-      - '--platform=managed'
-      - '--allow-unauthenticated'
+      - 'scripts/cloudrun-release.py'
+      - 'plan'
+      - '--project=${PROJECT_ID}'
+      - '--commit=${COMMIT_SHA}'
+      - '--build-id=${BUILD_ID}'
+      - '--expected-resource-version=${_SERVICE_RESOURCE_VERSION}'
+      - '--'
       - '--port=3000'
       - '--cpu=4'
       - '--memory=4Gi'
@@ -86,6 +72,56 @@ steps:
       # (pool close 2 + log headroom 2) = 10 <= 10, no unbudgeted overhang.
       # GKE uses the larger built-in defaults instead.
       - '--set-env-vars=^;^NODE_ENV=production;USE_GCP_KMS=true;GCP_PROJECT_ID=${PROJECT_ID};ALLOWED_ORIGINS=https://login.divine.video,https://divine.video,https://*.openvine-app.pages.dev;ALLOWED_TENANT_DOMAINS=login.divine.video;APP_URL=https://login.divine.video;FROM_EMAIL=noreply@divine.video;RUST_LOG=info;ENABLE_EXAMPLES=true;SQLX_STATEMENT_CACHE=100;SQLX_POOL_SIZE=50;ALLOWED_PUBKEYS=89ef92b9ebe6dc1e4ea398f6477f227e95429627b0a33dc89b640e137b256be5,76c71aae3a491f1d9eec47cba17e229cda4113a0bbb6e6ae1776d7643e29cafa;BUNKER_RELAYS=wss://relay.divine.video,wss://relay.primal.net,wss://relay.nsec.app,wss://nos.lol;ENABLE_DIVINE_NAMES=true;SHOW_TEAMS_FUNCTIONALITY=true;EMAIL_DELIVERY_SOURCE_TRUSTED_PROXY_HOPS=0;SHUTDOWN_GRACE_PERIOD_CEILING_SECS=10;SHUTDOWN_PRE_DRAIN_SECS=0;SHUTDOWN_HTTP_DRAIN_SECS=3;SHUTDOWN_SIGNER_DRAIN_SECS=3;SHUTDOWN_TEARDOWN_MARGIN_SECS=4;KEYCAST_SOCIAL_LOGIN_ENABLED=true;GOOGLE_CLIENT_IDS=972941478875-rgd0b5c9fs0s5nlf1fm5f9qe9ag7aslo.apps.googleusercontent.com;GOOGLE_WEB_CLIENT_ID=972941478875-rgd0b5c9fs0s5nlf1fm5f9qe9ag7aslo.apps.googleusercontent.com;GOOGLE_AUTHORIZED_PARTIES=972941478875-ola2pqhk40lo1gbo4jdlir5nrftnriha.apps.googleusercontent.com,972941478875-ld0v4ao6nvqlj9ff3um7qmakml7v1sq3.apps.googleusercontent.com,972941478875-ck0sk1m06jp67u9qn0a4tfrjq3f7k67e.apps.googleusercontent.com,972941478875-vdldj2v1d28gae6dn0kqgl8eapttj3n0.apps.googleusercontent.com;APPLE_CLIENT_IDS=co.openvine.app;APPLE_SERVICES_ID=co.openvine.app.login;APPLE_WEB_REDIRECT_URI=https://login.divine.video/api/oauth/authorize;APPLE_ANDROID_SERVICES_ID=co.openvine.app.android;APPLE_ANDROID_REDIRECT_URI=https://login.divine.video/api/headless/social-login/apple/callback;APPLE_ANDROID_PACKAGES=co.openvine.app;APPLE_TEAM_ID=GZCZBKH7MY;APPLE_KEY_ID=PUQPV6D7LR'
+
+  # run-migrations: rechecks that the service is still at the captured
+  # resource version and that no other keycast build is pending, queued or
+  # working. If keycast-migrate is not yet guarded for this build, a PUT
+  # conditional on the job's resource version sets its image to this build's
+  # tag@digest and its command to a fixed /bin/sh guard that runs
+  # `/app/keycast --migrate` only when CLOUD_RUN_EXECUTION is
+  # keycast-migrate-<build id>, and starts nothing; env, secrets, identity and
+  # network stay as they are. Once Cloud Run reports that guard ready, the
+  # step rechecks builds, executions, the service and the job, then a second
+  # conditional PUT on that same job version sets only runExecutionToken,
+  # starting one execution. Waits for it and fails unless it ran the guard on
+  # exactly that digest and succeeded. The job stays pinned and guarded, so
+  # any other execution of it fails without migrating. sqlx tracks applied
+  # versions and takes an advisory lock, as before.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'run-migrations'
+    entrypoint: python3
+    args:
+      - 'scripts/cloudrun-release.py'
+      - 'migrate'
+      - '--project=${PROJECT_ID}'
+      - '--commit=${COMMIT_SHA}'
+      - '--build-id=${BUILD_ID}'
+      - '--expected-resource-version=${_SERVICE_RESOURCE_VERSION}'
+
+  # The convenience :latest pointer moves only once this build's guarded
+  # migration has succeeded, so a build from an older checkout cannot pick
+  # up this image through :latest before the guard is in place. The images
+  # list below pushes both tags again when the build succeeds.
+  - name: 'gcr.io/cloud-builders/docker'
+    args:
+      - 'push'
+      - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
+
+  # deploy: checks the migration execution again, then writes the planned
+  # service with a PUT that carries the captured resource version. Cloud Run
+  # answers 409, and nothing is written, if anything changed the service
+  # since. Waits for the rollout and checks that the revision serving all
+  # traffic runs this build's digest.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy'
+    entrypoint: python3
+    args:
+      - 'scripts/cloudrun-release.py'
+      - 'deploy'
+      - '--project=${PROJECT_ID}'
+      - '--commit=${COMMIT_SHA}'
+      - '--build-id=${BUILD_ID}'
+      - '--expected-resource-version=${_SERVICE_RESOURCE_VERSION}'
 
   # Smoke tests - verify deployment
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
@@ -186,6 +222,10 @@ steps:
 images:
   - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:${COMMIT_SHA}-${BUILD_ID}'
   - 'us-central1-docker.pkg.dev/${PROJECT_ID}/docker/keycast:latest'
+
+substitutions:
+  # Set by `bun run deploy`. Left empty, the plan step refuses to run.
+  _SERVICE_RESOURCE_VERSION: ''
 
 options:
   machineType: 'E2_HIGHCPU_8'

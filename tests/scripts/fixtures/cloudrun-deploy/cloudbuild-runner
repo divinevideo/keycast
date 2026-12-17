@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# Plays `gcloud builds submit` for cloudrun-deploy-test.sh: reads the submitted
+# cloudbuild.yaml with Bun.YAML, applies the substitutions as Cloud Build
+# would, and runs the steps in order from the submitted directory. Docker steps
+# are simulated (a push records the tag in registry.json with this build's
+# digest). Steps with entrypoint python3 or gcloud really run, against the
+# fake gcloud and curl. The bash smoke-test step is not run. Each step's output goes to
+# builds/ID-step-N.log, like Cloud Build's own logs.
+#
+# Fake knobs (environment):
+#   FAKE_BUILD_ID           build ID (default 0f3c9a1e-1111-4222-8333-444455556666)
+#   FAKE_BUILD_STATUS       WORKING: nothing runs and the build never finishes.
+#                           FAILURE: the build fails after its steps, as when
+#                           pushing its images (unless a step fails first)
+#   FAKE_BUILD_FAILED_STEP  index of a step that fails without running
+#   FAKE_BUILD_DEPLOYS      0: the deploy step succeeds without running
+#   FAKE_BUILD_PRINTS_ID    0: no build ID is printed
+#   FAKE_RACE               1: another release deploys right after the build
+#   FAKE_LEGACY_BUILD_BEFORE_MIGRATE
+#                           1: a build from an older pipeline is queued after
+#                           the plan step and before run-migrations
+set -euo pipefail
+
+state=${FAKE_STATE:?}
+id=${FAKE_BUILD_ID:-0f3c9a1e-1111-4222-8333-444455556666}
+repository=us-central1-docker.pkg.dev/openvine-co/docker/keycast
+
+config="" project="" substitutions=""
+for arg in "$@"; do
+	case "$arg" in
+	--config=*) config=${arg#--config=} ;;
+	--project=*) project=${arg#--project=} ;;
+	--substitutions=*) substitutions=${arg#--substitutions=} ;;
+	--async | --format=value\(id\) | --region=global) ;;
+	*)
+		echo "fake builds submit: unexpected argument: $arg" >&2
+		exit 64
+		;;
+	esac
+done
+[[ -f "$config" && "$project" == openvine-co ]] || {
+	echo "fake builds submit: bad config or project" >&2
+	exit 64
+}
+printf '%s\n' "$PWD" >"$state/submit-dir"
+touch "$state/build-started"
+# This build is listed as working while its steps run, as Cloud Build lists it.
+jq --arg id "$id" --arg image "us-central1-docker.pkg.dev/openvine-co/docker/keycast:self" \
+	'. + [{id: $id, status: "WORKING", images: [$image]}]' "$state/ongoing.json" >"$state/ongoing.tmp"
+mv "$state/ongoing.tmp" "$state/ongoing.json"
+
+# Built-in and user substitutions, user defaults from the config first.
+values=$(CONFIG="$config" bun -e '
+	const config = Bun.YAML.parse(await Bun.file(process.env.CONFIG).text());
+	console.log(JSON.stringify(config.substitutions ?? {}));')
+values=$(jq -c --arg id "$id" --arg project "$project" '. + {BUILD_ID: $id, PROJECT_ID: $project}' <<<"$values")
+IFS=, read -r -a pairs <<<"$substitutions"
+for pair in "${pairs[@]}"; do
+	values=$(jq -c --arg k "${pair%%=*}" --arg v "${pair#*=}" '. + {($k): $v}' <<<"$values")
+done
+steps=$(CONFIG="$config" bun -e '
+	const config = Bun.YAML.parse(await Bun.file(process.env.CONFIG).text());
+	console.log(JSON.stringify(config.steps));' |
+	jq -c --argjson values "$values" '[.[] | .args = [.args[] |
+		gsub("\\$\\{(?<k>[A-Z_]+)\\}"; $values[.k] // error("unknown substitution \(.k)")) | gsub("\\$\\$"; "$")]]')
+commit=$(jq -r '.COMMIT_SHA // ""' <<<"$values")
+digest="sha256:$(printf '%s' "$id" | sha256sum | cut -c1-64)"
+
+count=$(jq length <<<"$steps")
+statuses=()
+build_status=SUCCESS
+for ((i = 0; i < count; i++)); do
+	step=$(jq -c ".[$i]" <<<"$steps")
+	if [[ "${FAKE_BUILD_STATUS:-}" == WORKING ]]; then
+		statuses+=("$([[ $i == 0 ]] && echo WORKING || echo QUEUED)")
+		build_status=WORKING
+		continue
+	fi
+	if [[ "$build_status" != SUCCESS ]]; then
+		statuses+=(QUEUED)
+		continue
+	fi
+	log="$state/builds/$id-step-$i.log"
+	step_status=SUCCESS
+	mapfile -t args < <(jq -r '.args[]' <<<"$step")
+	if [[ "${FAKE_BUILD_FAILED_STEP:-99}" == "$i" ]]; then
+		step_status=FAILURE
+	elif [[ $(jq -r .name <<<"$step") == gcr.io/cloud-builders/docker ]]; then
+		if [[ "${args[0]}" == push ]]; then
+			jq --arg tag "${args[1]}" --arg digest "$digest" '. + {($tag): $digest}' "$state/registry.json" >"$state/registry.tmp"
+			mv "$state/registry.tmp" "$state/registry.json"
+		fi
+	elif [[ $(jq -r .entrypoint <<<"$step") == python3 ]]; then
+		if [[ $(jq -r .id <<<"$step") == run-migrations && "${FAKE_LEGACY_BUILD_BEFORE_MIGRATE:-}" == 1 ]]; then
+			jq '. + [{id: "legacy-build", status: "QUEUED",
+				images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' \
+				"$state/ongoing.json" >"$state/ongoing.tmp"
+			mv "$state/ongoing.tmp" "$state/ongoing.json"
+		fi
+		if [[ $(jq -r .id <<<"$step") == deploy && "${FAKE_BUILD_DEPLOYS:-1}" == 0 ]]; then
+			:
+		elif ! python3 "${args[@]}" >"$log" 2>&1; then
+			step_status=FAILURE
+		fi
+	elif [[ $(jq -r .entrypoint <<<"$step") == gcloud ]]; then
+		# Older pipelines call gcloud directly; it is the fake gcloud here.
+		if ! gcloud "${args[@]}" >"$log" 2>&1; then
+			step_status=FAILURE
+		fi
+	elif [[ $(jq -r .entrypoint <<<"$step") != bash ]]; then
+		step_status=FAILURE
+	fi
+	statuses+=("$step_status")
+	[[ "$step_status" == SUCCESS ]] || build_status=FAILURE
+done
+if [[ "$build_status" == SUCCESS && "${FAKE_BUILD_STATUS:-}" == FAILURE ]]; then
+	build_status=FAILURE
+fi
+if [[ "${FAKE_RACE:-}" == 1 ]]; then
+	jq -n --arg image "$repository:$commit-other-build" '{
+		metadata: {name: "keycast-00011-other", creationTimestamp: "2026-12-11T00:00:00Z"},
+		spec: {containers: [{image: $image}]},
+		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@sha256:" + ("f" * 64)),
+			conditions: [{type: "Ready", status: "True"}]}}' >"$state/revisions/keycast-00011-other.json"
+	jq --arg image "$repository:$commit-other-build" '
+		.metadata.generation += 1 | .metadata.resourceVersion = "rv-other"
+		| .spec.template.spec.containers[0].image = $image
+		| .status.observedGeneration = .metadata.generation
+		| .status.latestCreatedRevisionName = "keycast-00011-other"
+		| .status.latestReadyRevisionName = "keycast-00011-other"
+		| .status.traffic = [{revisionName: "keycast-00011-other", percent: 100, latestRevision: true}]' \
+		"$state/service.json" >"$state/service.tmp"
+	mv "$state/service.tmp" "$state/service.json"
+fi
+
+printf '%s\n' "${statuses[@]}" | jq -R . | jq -s --arg id "$id" --arg commit "$commit" --arg status "$build_status" \
+	--argjson steps "$steps" '{id: $id, status: $status, substitutions: {COMMIT_SHA: $commit},
+		steps: [to_entries[] | {name: $steps[.key].name, status: .value}
+			+ (if $steps[.key].id then {id: $steps[.key].id} else {} end)]}' >"$state/builds/$id.json"
+jq --arg id "$id" --arg status "$build_status" 'map(if .id == $id then .status = $status else . end)' \
+	"$state/ongoing.json" >"$state/ongoing.tmp"
+mv "$state/ongoing.tmp" "$state/ongoing.json"
+if [[ "${FAKE_BUILD_PRINTS_ID:-1}" == 1 ]]; then
+	printf '%s\n' "$id"
+fi
