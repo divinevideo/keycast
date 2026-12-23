@@ -730,26 +730,35 @@ pub async fn authorize_get(
     let tenant_id = tenant.0.id;
     let pool = &auth_state.state.db;
 
-    // Validate redirect_uri against registered client patterns (only if client is registered).
-    // Open OAuth: unregistered client_ids are permitted; registration only narrows redirect URIs.
-    {
+    // Look up registered client once and use it for redirect URI validation,
+    // display name, and trusted auto-approve checks.
+    // Open OAuth: unregistered client_ids are permitted; registration narrows
+    // redirect URIs and optionally marks trusted first-party clients.
+    let registered_client = {
         let client_repo = keycast_core::repositories::RegisteredClientRepository::new(pool.clone());
+        let client = client_repo
+            .find_by_client_id(&params.client_id, tenant_id)
+            .await?;
 
-        if let Err(e) = client_repo
-            .validate_redirect_uri(&params.client_id, &params.redirect_uri, tenant_id)
-            .await
-        {
-            tracing::warn!(
-                "Redirect URI validation failed for client '{}': {}",
-                params.client_id,
-                e
-            );
-            return Err(OAuthError::InvalidRequest(format!(
-                "redirect_uri is not allowed for this client: {}",
-                e
-            )));
+        if let Some(ref client) = client {
+            if let Err(e) = client.validate_redirect_uri(&params.redirect_uri) {
+                tracing::warn!(
+                    "Redirect URI validation failed for client '{}': {}",
+                    params.client_id,
+                    e
+                );
+                return Err(OAuthError::InvalidRequest(format!(
+                    "redirect_uri is not allowed for this client: {}",
+                    e
+                )));
+            }
         }
-    }
+        client
+    };
+    let app_display_name = registered_client
+        .as_ref()
+        .map(|c| c.name.as_str())
+        .unwrap_or(&params.client_id);
 
     // Check if user is authenticated via cookie and extract pubkey
     let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
@@ -959,6 +968,63 @@ pub async fn authorize_get(
         }
     }
 
+    // Trusted first-party client auto-approve: skip chooser and consent screens
+    // on first visit when the user is already authenticated, the client is
+    // marked trusted, prompt=consent was not requested, and the requested
+    // policy scope is valid.
+    if let (Some(ref pubkey), Some((scope, _policy_id))) = (&user_pubkey, requested_policy) {
+        if registered_client.as_ref().is_some_and(|c| c.is_trusted) && !force_consent {
+            tracing::info!(
+                "Auto-approving trusted registered client '{}' for user {}",
+                params.client_id,
+                pubkey
+            );
+
+            let code: String = rand::thread_rng()
+                .sample_iter(&rand::distributions::Alphanumeric)
+                .take(32)
+                .map(char::from)
+                .collect();
+
+            let expires_at = Utc::now() + Duration::minutes(10);
+
+            store_oauth_code(
+                pool,
+                tenant_id,
+                &code,
+                pubkey,
+                &params.client_id,
+                &params.redirect_uri,
+                scope,
+                params.code_challenge.as_deref(),
+                params.code_challenge_method.as_deref(),
+                expires_at,
+                None,
+                params.state.as_deref(),
+                false,
+            )
+            .await?;
+
+            let sep = if params.redirect_uri.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            let redirect_url = if let Some(ref state) = params.state {
+                format!(
+                    "{}{}code={}&state={}",
+                    params.redirect_uri,
+                    sep,
+                    code,
+                    urlencoding::encode(state)
+                )
+            } else {
+                format!("{}{}code={}", params.redirect_uri, sep, code)
+            };
+            return Ok(Redirect::to(&redirect_url).into_response());
+        }
+    }
+
     // Load policy info from scope for display
     // Default to "policy:full" if no scope provided (permissive for dev, can tighten later)
     let scope_str = params.scope.as_deref().unwrap_or("policy:full");
@@ -1135,7 +1201,7 @@ pub async fn authorize_get(
     <div class="container">
         <div class="header">
             <h1>Choose an account</h1>
-            <p>{} wants to connect to your Keycast account. Confirm which account you want to use before reviewing access.</p>
+            <p>{} wants to connect to your {} account. Confirm which account you want to use before reviewing access.</p>
         </div>
         <div class="card">
             <div class="account">
@@ -1170,8 +1236,9 @@ pub async fn authorize_get(
 </body>
 </html>
         "#,
-                escape_html(&params.client_id), // header app context
-                escape_html(identity_label),    // signed-in identity
+                escape_html(app_display_name), // header app context
+                escape_html(BRAND_NAME),       // tenant brand name
+                escape_html(identity_label),   // signed-in identity
             )
         } else {
             // User is authenticated - show approval screen
@@ -1504,6 +1571,7 @@ pub async fn authorize_get(
 
     <script>
         const clientId = {client_id_js};
+        const appDisplayName = {app_display_name_js};
         const redirectUri = {redirect_uri_js};
         const scope = {scope_js};
         const codeChallenge = {code_challenge_js};
@@ -1548,7 +1616,7 @@ pub async fn authorize_get(
 
         // Extract first letter for app icon
         function setAppIcon() {{
-            const name = clientId.replace(/[-_]/g, ' ');
+            const name = appDisplayName.replace(/[-_]/g, ' ');
             const firstLetter = name.charAt(0).toUpperCase();
             document.getElementById('app_icon_letter').textContent = firstLetter;
         }}
@@ -1712,20 +1780,20 @@ pub async fn authorize_get(
 </body>
 </html>
         "#,
-                client_id_html = escape_html(&params.client_id),
+                client_id_html = escape_html(app_display_name),
                 app_icon_letter = escape_html(
-                    &params
-                        .client_id
+                    &app_display_name
                         .chars()
                         .next()
                         .unwrap_or('A')
                         .to_uppercase()
                         .to_string()
                 ),
-                client_id_html2 = escape_html(&params.client_id),
+                client_id_html2 = escape_html(app_display_name),
                 session_identity_html = escape_html(user_email.as_deref().unwrap_or(npub.as_str())),
                 npub_html = escape_html(&npub),
                 client_id_js = js_string_literal(&params.client_id),
+                app_display_name_js = js_string_literal(&app_display_name),
                 redirect_uri_js = js_string_literal(&params.redirect_uri),
                 scope_js = js_string_literal(&scope_str),
                 code_challenge_js =
@@ -2185,6 +2253,7 @@ pub async fn authorize_get(
 
     <script>
         const clientId = {client_id_js};
+        const appDisplayName = {app_display_name_js};
         const redirectUri = {redirect_uri_js};
         const scope = {scope_js};
         const codeChallenge = {code_challenge_js};
@@ -2194,7 +2263,7 @@ pub async fn authorize_get(
         const state = new URLSearchParams(window.location.search).get('state');
 
         // Set app icon letter
-        document.getElementById('app_icon_letter').textContent = clientId.charAt(0).toUpperCase();
+        document.getElementById('app_icon_letter').textContent = appDisplayName.charAt(0).toUpperCase();
 
         // Set app domain from redirect URI
         try {{
@@ -2462,18 +2531,18 @@ pub async fn authorize_get(
 </body>
 </html>
         "#,
-            client_id_html = escape_html(&params.client_id),
+            client_id_html = escape_html(app_display_name),
             app_icon_letter = escape_html(
-                &params
-                    .client_id
+                &app_display_name
                     .chars()
                     .next()
                     .unwrap_or('A')
                     .to_uppercase()
                     .to_string()
             ),
-            client_id_html2 = escape_html(&params.client_id),
+            client_id_html2 = escape_html(app_display_name),
             client_id_js = js_string_literal(&params.client_id),
+            app_display_name_js = js_string_literal(&app_display_name),
             redirect_uri_js = js_string_literal(&params.redirect_uri),
             scope_js = js_string_literal(&scope_str),
             code_challenge_js = js_string_literal(&params.code_challenge.as_deref().unwrap_or("")),
