@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Fake gcloud for cloudrun-deploy-test.sh. State lives in $FAKE_STATE:
+#   service.json      the service, as `run services describe` prints it
+#   revisions/NAME    one JSON file per revision
+#   registry          lines of "<tag> <digest>"
+#   job-image         the migration job's current image
+#   job-generation    the migration job's generation
+#   executions/NAME   one JSON file per execution started by a job replace
+#   executions.json   what `run jobs executions list` prints
+#   calls.log         one line per invocation
+# Any command that changes the service or the job is unexpected: the script
+# must change them only through the conditional replace that the fake curl
+# implements.
+set -euo pipefail
+
+state=${FAKE_STATE:?}
+printf '%s\n' "$*" >>"$state/calls.log"
+
+flag() {
+	local name=$1 arg
+	shift
+	for arg in "$@"; do
+		if [[ "$arg" == "$name="* ]]; then
+			printf '%s\n' "${arg#"$name="}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+case "$1 $2 ${3:-}" in
+"auth print-access-token "*)
+	echo "fake-access-token"
+	;;
+"run services describe")
+	cat "$state/service.json"
+	;;
+"run revisions describe")
+	cat "$state/revisions/$4"
+	;;
+"artifacts docker images")
+	reference=$5
+	digest=$(awk -v tag="${reference##*:}" '$1 == tag { print $2 }' "$state/registry")
+	[[ -n "$digest" ]] || exit 1
+	printf '%s\n' "$digest"
+	;;
+"run jobs executions")
+	if [[ "$4" == describe ]]; then
+		cat "$state/executions/$5"
+	else
+		cat "$state/executions.json"
+	fi
+	;;
+"run jobs describe")
+	generation=$(cat "$state/job-generation")
+	jq -n --arg image "$(cat "$state/job-image")" --argjson generation "$generation" '{
+		metadata: ({name: "keycast-migrate", generation: $generation, resourceVersion: "job-\($generation)"}
+			+ (if env.FAKE_JOB_BREAKGLASS == "1" then {annotations: {"run.googleapis.com/binary-authorization-breakglass": "reason"}} else {} end)),
+		spec: {template: {spec: {template: {spec: {containers: [{image: $image, args: ["--migrate"]}]}}}}},
+		status: {executionCount: 4}
+	}'
+	# An edit that lands between the read and the pin.
+	if [[ "${FAKE_JOB_EDITED_BEFORE_PIN:-}" == 1 && ! -e "$state/job-edited" ]]; then
+		touch "$state/job-edited"
+		echo $((generation + 1)) >"$state/job-generation"
+	fi
+	;;
+*)
+	echo "fake gcloud: unexpected command: $*" >&2
+	exit 64
+	;;
+esac

@@ -7,7 +7,7 @@ use keycast_core::encryption::KeyManager;
 use keycast_core::secret_pool::SecretPoolReceiver;
 use keycast_core::signing_handler::SignerHandlersCache;
 use moka::future::Cache;
-use nostr_sdk::Keys;
+use nostr_sdk::{Keys, PublicKey};
 use once_cell::sync::OnceCell;
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -59,6 +59,11 @@ pub struct KeycastState {
     pub http_handler_cache: HttpHandlerCache,
     /// Short-lived account restrictions and minor-safety state for warm HTTP RPCs.
     pub account_status_cache: AccountStatusCache,
+    /// Divine moderation pubkeys: the only conversation a restricted (suspended
+    /// or banned) account may read and answer through the NIP-17 batch methods.
+    /// Production sets [`keycast_core::moderation_dm::moderation_pubkeys`];
+    /// tests inject a key they hold. No environment override.
+    pub moderation_pubkeys: Arc<[PublicKey]>,
     /// Server keys for signing UCANs for users without personal keys
     pub server_keys: Keys,
     /// Tenant cache: domain -> Tenant (preloaded at startup for zero-latency lookups)

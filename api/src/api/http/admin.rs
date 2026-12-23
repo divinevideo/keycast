@@ -2451,6 +2451,19 @@ pub(crate) fn authorize_service_token(headers: &HeaderMap) -> Result<(), ApiErro
     )
 }
 
+/// Constant-time bearer check against the read-only minor-status credential.
+///
+/// Deliberately separate from `KEYCAST_SERVICE_TOKEN` so callers that only need
+/// to check `verified_minor` (such as the quest service) cannot reach
+/// account-mutating or broader service-admin routes, and vice versa.
+fn authorize_minor_status_read_token(headers: &HeaderMap) -> Result<(), ApiError> {
+    authorize_configured_service_token(
+        headers,
+        "KEYCAST_MINOR_STATUS_READ_TOKEN",
+        "Minor status read credential not configured",
+    )
+}
+
 /// Constant-time bearer check for a service credential held in an environment
 /// variable. Callers supply the missing-configuration message so each endpoint
 /// controls whether its response names the credential.
@@ -2500,6 +2513,10 @@ pub struct UserStatusResponse {
     /// Stored email that has not been confirmed (`email_verified` explicitly
     /// false). Always serialized.
     pub email_unconfirmed: bool,
+    /// Counter that moves on every status write, same-status writes included.
+    /// Send it back as `expected_status_version` to refuse a write if any status
+    /// write landed since this read. Always serialized.
+    pub status_version: i64,
 }
 
 pub async fn get_user_status_admin(
@@ -2519,6 +2536,7 @@ pub async fn get_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2532,6 +2550,39 @@ pub async fn get_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MinorStatusResponse {
+    pub verified_minor: bool,
+}
+
+/// Read-only lookup of whether a Keycast account is an approved minor.
+///
+/// Authorized by `KEYCAST_MINOR_STATUS_READ_TOKEN` (never `KEYCAST_SERVICE_TOKEN`).
+/// Returns only `{ "verified_minor": bool }` for existing accounts in the caller's
+/// tenant, 404 when Keycast has no row for the pubkey, and 400 for malformed pubkeys.
+pub async fn get_user_minor_status_admin(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Path(pubkey): Path<String>,
+) -> ApiResult<Json<MinorStatusResponse>> {
+    authorize_minor_status_read_token(&headers)?;
+    validate_pubkey_path(&pubkey)?;
+
+    let tenant_id = tenant.0.id;
+    let user_repo = UserRepository::new(auth_state.state.db.clone());
+
+    let row = user_repo
+        .get_verified_minor(&pubkey, tenant_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+
+    Ok(Json(MinorStatusResponse {
+        verified_minor: row.verified_minor,
     }))
 }
 
@@ -2549,6 +2600,13 @@ pub struct SetUserStatusRequest {
     /// the database); otherwise nothing is written and the response is 409 with
     /// a `status_mismatch:` error. Absent: the write is unconditional.
     pub expected_status: Option<String>,
+    /// Optional precondition on the account's `status_version` (from a prior GET
+    /// or PUT). When present the write applies only if no status write, a
+    /// same-status re-suspend included, landed since that read; otherwise 409
+    /// `status_mismatch:`. Absent or null: no version precondition. Taken as a raw
+    /// JSON value so a non-integer is answered with a 400 naming the field rather
+    /// than the extractor's generic rejection.
+    pub expected_status_version: Option<serde_json::Value>,
 }
 
 pub async fn set_user_status_admin(
@@ -2585,6 +2643,18 @@ pub async fn set_user_status_admin(
         }
     };
 
+    let expected_status_version = match req.expected_status_version.as_ref() {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(version) => Some(version),
+            None => {
+                return Err(ApiError::bad_request(
+                    "Invalid expected_status_version. Must be an integer",
+                ))
+            }
+        },
+    };
+
     // Validate the optional actor as a 64-char hex pubkey so a T&S action never
     // silently loses its audit trail to a malformed actor (mirrors
     // clear_verified_minor_admin).
@@ -2613,21 +2683,27 @@ pub async fn set_user_status_admin(
     } else {
         reason_clean.as_deref()
     };
-    let Some((old_status, updated_status, suspended_reason, suspended_at)) = user_repo
-        .set_user_status_if(
-            &pubkey,
-            tenant_id,
-            &status,
-            reason,
-            expected_status.as_ref(),
-        )
-        .await?
+    let Some((old_status, updated_status, suspended_reason, suspended_at, status_version)) =
+        user_repo
+            .set_user_status_if(
+                &pubkey,
+                tenant_id,
+                &status,
+                reason,
+                expected_status.as_ref(),
+                expected_status_version,
+            )
+            .await?
     else {
         // Precondition failed: nothing was written, so no cache invalidation,
         // audit row or status-change log. The caller re-reads and decides.
-        return Err(ApiError::conflict(
-            "status_mismatch: account status is not the expected_status",
-        ));
+        return Err(ApiError::conflict(if expected_status_version.is_some() {
+            // Either precondition may be the one that failed, and the status
+            // itself may not have changed.
+            "status_mismatch: expected_status or expected_status_version does not match the account"
+        } else {
+            "status_mismatch: account status is not the expected_status"
+        }));
     };
     super::nostr_rpc::invalidate_account_status_cache(
         &auth_state.state.account_status_cache,
@@ -2682,7 +2758,8 @@ pub async fn set_user_status_admin(
 
     // set_user_status_if doesn't return verified_minor or email state, so fetch
     // them separately. This is the write path (infrequent), so the extra query
-    // is acceptable. Status fields come from the update above, not this read.
+    // is acceptable. Status fields and status_version come from the update
+    // above, not this read.
     let (verified_minor, verified_minor_at, email_unconfirmed) = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2703,6 +2780,7 @@ pub async fn set_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     }))
 }
 
@@ -2884,6 +2962,7 @@ pub async fn clear_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2897,6 +2976,7 @@ pub async fn clear_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     }))
 }
 
@@ -2985,6 +3065,7 @@ pub async fn set_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
@@ -2998,6 +3079,7 @@ pub async fn set_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        status_version,
     }))
 }
 

@@ -8,11 +8,14 @@ use nostr_sdk::PublicKey;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use std::sync::OnceLock;
 
+/// (old_status, new_status, suspended_reason, suspended_at, status_version), where
+/// `status_version` is the account's counter after the write.
 pub type StatusTransition = (
     UserStatus,
     UserStatus,
     Option<String>,
     Option<DateTime<Utc>>,
+    i64,
 );
 
 /// Data returned when looking up a user by verification token.
@@ -442,6 +445,8 @@ pub struct FullAdminStatusRow {
     /// explicitly false. NULL `email_verified` (legacy rows) or no email is not
     /// unconfirmed.
     pub email_unconfirmed: bool,
+    /// Moves on every status write; see `set_user_status_if`.
+    pub status_version: i64,
 }
 
 /// Identity state read off the old pubkey in `change_key_transaction` and
@@ -1597,7 +1602,8 @@ impl UserRepository {
 
     /// Set user's account status. Clears suspended_reason/suspended_at when setting to active.
     /// Preserves suspended_at when escalating between non-active states (e.g. suspended → banned).
-    /// Returns (old_status, new_status, suspended_reason, suspended_at) atomically via CTE.
+    /// Returns (old_status, new_status, suspended_reason, suspended_at, status_version)
+    /// atomically via CTE.
     pub async fn set_user_status(
         &self,
         pubkey: &str,
@@ -1607,7 +1613,7 @@ impl UserRepository {
     ) -> Result<StatusTransition, RepositoryError> {
         // With no precondition the only way to write nothing is a missing account,
         // which set_user_status_if already reports as NotFound.
-        self.set_user_status_if(pubkey, tenant_id, status, reason, None)
+        self.set_user_status_if(pubkey, tenant_id, status, reason, None, None)
             .await?
             .ok_or_else(|| RepositoryError::NotFound("user not found".to_string()))
     }
@@ -1615,10 +1621,16 @@ impl UserRepository {
     /// Like [`Self::set_user_status`], but when `expected` is `Some` the write is a
     /// single compare-and-set: the UPDATE only matches a row whose current status
     /// equals `expected`, so a concurrent ban or other status change cannot be
-    /// overwritten between the caller's read and this write. (A same-status
-    /// re-suspend still matches; the compare is on `status` only.)
+    /// overwritten between the caller's read and this write. A same-status
+    /// re-suspend still matches a status-only compare.
     ///
-    /// Returns `Ok(None)` when the account exists but its status is not `expected`
+    /// Every write this applies moves `status_version` by one, same-status writes
+    /// included. When `expected_version` is `Some`, the UPDATE also only matches a
+    /// row whose counter still equals it, in the same statement, so any status
+    /// write since the caller's read (a same-status re-suspend included) refuses
+    /// this one.
+    ///
+    /// Returns `Ok(None)` when the account exists but a precondition failed
     /// (nothing was written), and `NotFound` when the account does not exist.
     pub async fn set_user_status_if(
         &self,
@@ -1627,12 +1639,16 @@ impl UserRepository {
         status: &UserStatus,
         reason: Option<&str>,
         expected: Option<&UserStatus>,
+        expected_version: Option<i64>,
     ) -> Result<Option<StatusTransition>, RepositoryError> {
         let now = Utc::now();
         let suspended_reason: Option<&str> = if status.is_active() { None } else { reason };
         // When setting to active, clear suspended_at. When restricting, preserve existing
         // suspended_at if already set (escalation), otherwise set it now.
-        // `$7 IS NULL OR status = $7` keeps the unconditional path unchanged.
+        // `$7 IS NULL OR status = $7` and `$8 IS NULL OR status_version = $8` keep
+        // the unconditional path unchanged. The table's trigger counts status
+        // writes that do not bump `status_version` (an instance from before the
+        // column existed), and stands down for this statement's explicit bump.
         //
         // The preserve reads the row's own `users.suspended_at`, not the `old` CTE:
         // under READ COMMITTED an UPDATE that waited on a concurrent writer's row
@@ -1645,9 +1661,12 @@ impl UserRepository {
                suspended_at = CASE WHEN $1 = 'active' THEN NULL \
                                    WHEN users.suspended_at IS NOT NULL THEN users.suspended_at \
                                    ELSE $3 END, \
-               updated_at = $4 \
+               updated_at = $4, \
+               status_version = users.status_version + 1 \
              WHERE pubkey = $5 AND tenant_id = $6 AND ($7::text IS NULL OR status = $7) \
-             RETURNING (SELECT status FROM old), users.status, users.suspended_reason, users.suspended_at",
+               AND ($8::bigint IS NULL OR status_version = $8) \
+             RETURNING (SELECT status FROM old), users.status, users.suspended_reason, users.suspended_at, \
+               users.status_version",
         )
         .bind(status.as_str())
         .bind(suspended_reason)
@@ -1656,29 +1675,30 @@ impl UserRepository {
         .bind(pubkey)
         .bind(tenant_id)
         .bind(expected.map(UserStatus::as_str))
+        .bind(expected_version)
         .fetch_optional(&self.pool)
         .await?;
 
-        if let Some((old_status, new_status, reason, at)) = row {
+        if let Some((old_status, new_status, reason, at, version)) = row {
             // RETURNING's old status comes from the `old` CTE's statement-start
-            // snapshot. With a precondition, a written row matched `status = $7`
-            // on the current row, so the true old status is `expected` itself.
-            // Without one, the snapshot value is returned as it always was (a
-            // concurrent unconditional writer can make it stale; pre-existing).
+            // snapshot. With a status precondition, a written row matched
+            // `status = $7` on the current row, so the true old status is `expected`
+            // itself. Without one, the snapshot value is returned as it always was
+            // (a concurrent unconditional writer can make it stale; pre-existing).
             let old_status = match expected {
                 Some(expected) => expected.clone(),
                 None => old_status,
             };
-            return Ok(Some((old_status, new_status, reason, at)));
+            return Ok(Some((old_status, new_status, reason, at, version)));
         }
 
         // No row updated. Without a precondition that can only mean the account is
         // missing: answer exactly as the single unconditional statement always did,
         // with no follow-up read (which could race an insert into a spurious 409).
-        if expected.is_none() {
+        if expected.is_none() && expected_version.is_none() {
             return Err(RepositoryError::NotFound("user not found".to_string()));
         }
-        // With a precondition: either the account is missing or its status differs.
+        // With a precondition: either the account is missing or a precondition failed.
         // The follow-up read only picks the outcome; nothing is written. An insert
         // or delete landing between the UPDATE and this read can swap 404 and 409;
         // both mean nothing was written and the caller treats either as not done.
@@ -2625,7 +2645,8 @@ impl UserRepository {
     ) -> Result<Option<FullAdminStatusRow>, RepositoryError> {
         sqlx::query_as(
             "SELECT status, suspended_reason, suspended_at, verified_minor, verified_minor_at, \
-             COALESCE(email IS NOT NULL AND email_verified = false, false) AS email_unconfirmed \
+             COALESCE(email IS NOT NULL AND email_verified = false, false) AS email_unconfirmed, \
+             status_version \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
         .bind(pubkey)
@@ -5940,5 +5961,226 @@ mod tests {
             matches!(result, Err(RepositoryError::NotFound(_))),
             "completing a missing row must fail with NotFound, got: {result:?}"
         );
+    }
+
+    /// Inserts an active account with an email, so set_verified_minor accepts it
+    /// (a credential-less row is refused as unclaimed). Returns its hex pubkey.
+    async fn insert_status_version_user(pool: &PgPool) -> String {
+        let pubkey = Keys::generate().public_key().to_hex();
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, email, created_at, updated_at) \
+             VALUES ($1, 1, $2, NOW(), NOW())",
+        )
+        .bind(&pubkey)
+        .bind(format!("status-version-{}@example.test", test_suffix()))
+        .execute(pool)
+        .await
+        .unwrap();
+        pubkey
+    }
+
+    async fn read_status_version_row(pool: &PgPool, pubkey: &str) -> (String, i64, DateTime<Utc>) {
+        sqlx::query_as(
+            "SELECT status, status_version, updated_at FROM users WHERE pubkey = $1 AND tenant_id = 1",
+        )
+        .bind(pubkey)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Every status write the repository applies moves the counter, including a
+    /// same-status re-suspend: a status-only compare cannot see that write, which
+    /// is the whole reason the counter exists.
+    #[tokio::test]
+    async fn test_status_write_bumps_status_version() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        assert_eq!(read_status_version_row(&pool, &pubkey).await.1, 0);
+
+        let first = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        assert_eq!(first.4, 1);
+        let second = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        assert_eq!(
+            second.4, 2,
+            "a same-status re-suspend must move the counter"
+        );
+
+        let row = repo
+            .get_full_admin_status(&pubkey, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status_version, 2);
+    }
+
+    /// Writes that do not touch status must leave the counter alone, or a correct
+    /// reactivation holding the earlier version would be refused.
+    #[tokio::test]
+    async fn test_unrelated_write_does_not_bump_status_version() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        let (_, _, _, _, version) = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repo.set_verified_minor(&pubkey, 1).await.unwrap(),
+            SetVerifiedMinorOutcome::Set
+        );
+        assert!(repo.clear_verified_minor(&pubkey, 1).await.unwrap());
+        sqlx::query("UPDATE users SET email = $2 WHERE pubkey = $1 AND tenant_id = 1")
+            .bind(&pubkey)
+            .bind(format!(
+                "status-version-changed-{}@example.test",
+                test_suffix()
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        assert_eq!(read_status_version_row(&pool, &pubkey).await.1, version);
+    }
+
+    #[tokio::test]
+    async fn test_expected_version_mismatch_writes_nothing() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        let (_, _, _, _, stale) = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        // The re-suspend keeps the status but moves the counter past `stale`.
+        repo.set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        let before = read_status_version_row(&pool, &pubkey).await;
+        assert_eq!(before.1, stale + 1);
+
+        let result = repo
+            .set_user_status_if(
+                &pubkey,
+                1,
+                &UserStatus::Active,
+                None,
+                Some(&UserStatus::Suspended),
+                Some(stale),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_none(), "a stale version must write nothing");
+
+        let after = read_status_version_row(&pool, &pubkey).await;
+        assert_eq!(
+            after, before,
+            "status, counter and updated_at must be unchanged"
+        );
+        assert_eq!(after.0, "suspended");
+    }
+
+    #[tokio::test]
+    async fn test_expected_version_match_applies_and_returns_next() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        let (_, _, _, _, current) = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+
+        let (old, new, reason, at, version) = repo
+            .set_user_status_if(
+                &pubkey,
+                1,
+                &UserStatus::Active,
+                None,
+                Some(&UserStatus::Suspended),
+                Some(current),
+            )
+            .await
+            .unwrap()
+            .expect("a current version must apply");
+        assert_eq!(old, UserStatus::Suspended);
+        assert_eq!(new, UserStatus::Active);
+        assert_eq!(reason, None);
+        assert_eq!(at, None);
+        assert_eq!(version, current + 1);
+        assert_eq!(read_status_version_row(&pool, &pubkey).await.1, current + 1);
+    }
+
+    /// The trigger counts a status write that does not bump the counter itself,
+    /// same-status writes included: during a rolling deploy an instance from
+    /// before this column re-suspends with exactly such a statement.
+    #[tokio::test]
+    async fn test_raw_status_update_bumped_by_trigger() {
+        let pool = setup_pool().await;
+        let pubkey = insert_status_version_user(&pool).await;
+
+        sqlx::query("UPDATE users SET status = 'banned' WHERE pubkey = $1 AND tenant_id = 1")
+            .bind(&pubkey)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(read_status_version_row(&pool, &pubkey).await.1, 1);
+
+        sqlx::query("UPDATE users SET status = 'suspended' WHERE pubkey = $1 AND tenant_id = 1")
+            .bind(&pubkey)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(read_status_version_row(&pool, &pubkey).await.1, 2);
+
+        sqlx::query("UPDATE users SET status = 'suspended' WHERE pubkey = $1 AND tenant_id = 1")
+            .bind(&pubkey)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_status_version_row(&pool, &pubkey).await.1,
+            3,
+            "a same-status raw write must move the counter too"
+        );
+    }
+
+    /// The version does not replace the status check: a current version with a
+    /// wrong `expected` status still writes nothing.
+    #[tokio::test]
+    async fn test_current_version_with_wrong_expected_status_writes_nothing() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let pubkey = insert_status_version_user(&pool).await;
+        let (_, _, _, _, current) = repo
+            .set_user_status(&pubkey, 1, &UserStatus::Suspended, Some("moderation"))
+            .await
+            .unwrap();
+        let before = read_status_version_row(&pool, &pubkey).await;
+
+        let result = repo
+            .set_user_status_if(
+                &pubkey,
+                1,
+                &UserStatus::Active,
+                None,
+                Some(&UserStatus::Banned),
+                Some(current),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            result.is_none(),
+            "a wrong expected status must write nothing"
+        );
+        assert_eq!(read_status_version_row(&pool, &pubkey).await, before);
     }
 }

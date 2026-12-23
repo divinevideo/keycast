@@ -1,0 +1,103 @@
+# Deploys an already-built image to the production Cloud Run service.
+#
+# Runs on a `cloudrun-deploy` repository dispatch or a manual run. It does not
+# build anything: the image tagged with the requested commit must already be in
+# the image repository. The steps live in scripts/cloudrun-deploy.sh.
+#
+# Request fields (workflow inputs, or `client_payload` on a dispatch):
+#   tag                   Required. Commit SHA tag to deploy, 7 to 40 hex characters.
+#   expected_current_tag  Optional. The run stops unless the serving revision runs
+#                         this commit. Guards against replacing a newer release.
+#   skip_migrations       Optional. Skip the migration job.
+#   rollback              Optional, dispatch only. Also skips the migration job.
+#   application, image, environment
+#                         Optional, dispatch only. When present they must be
+#                         keycast, keycast, and production.
+#   correlation_id        Optional. Echoed into the run summary for audit.
+#
+# Required GitHub Variables (repo-level):
+#   GCP_WIF_PROVIDER_CLOUDRUN_PROD     Workload Identity Federation provider resource name
+#   GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD  Deployer service account email
+#   GCP_PROJECT_ID_CLOUDRUN_PROD       Project that hosts the service and the migration job
+#   CLOUDRUN_REGION                    Region of the service and the migration job
+#   CLOUDRUN_SERVICE                   Cloud Run service name
+#   CLOUDRUN_MIGRATE_JOB               Cloud Run migration job name. Use a job that only this
+#                                      workflow executes: see docs/DEPLOYMENT.md.
+#   CLOUDRUN_IMAGE_REPOSITORY          Image path without a tag: REGION-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE
+#
+# The values of these variables appear in this repository's public run logs.
+
+name: Cloud Run Deploy
+
+on:
+  repository_dispatch:
+    types: [cloudrun-deploy]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Commit SHA tag to deploy (7 to 40 hex characters)'
+        required: true
+        type: string
+      expected_current_tag:
+        description: 'Stop unless the serving revision runs this commit SHA tag'
+        required: false
+        default: ''
+        type: string
+      skip_migrations:
+        description: 'Skip the migration job (use when rolling back to an earlier tag)'
+        required: false
+        default: false
+        type: boolean
+      correlation_id:
+        description: 'Audit correlation ID echoed into the run summary'
+        required: false
+        default: ''
+        type: string
+
+# One production deploy at a time. A queued run waits instead of cancelling the
+# one in progress.
+concurrency:
+  group: keycast-cloudrun-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy to Cloud Run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    # Manual runs must use the workflow and script on the default branch.
+    if: github.ref == 'refs/heads/main'
+    env:
+      # The script reads the request from the event file, so untrusted request
+      # fields never pass through an expression or a command line.
+      GCP_WIF_PROVIDER_CLOUDRUN_PROD: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}
+      GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD: ${{ vars.GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD }}
+      GCP_PROJECT_ID_CLOUDRUN_PROD: ${{ vars.GCP_PROJECT_ID_CLOUDRUN_PROD }}
+      CLOUDRUN_REGION: ${{ vars.CLOUDRUN_REGION }}
+      CLOUDRUN_SERVICE: ${{ vars.CLOUDRUN_SERVICE }}
+      CLOUDRUN_MIGRATE_JOB: ${{ vars.CLOUDRUN_MIGRATE_JOB }}
+      CLOUDRUN_IMAGE_REPOSITORY: ${{ vars.CLOUDRUN_IMAGE_REPOSITORY }}
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Validate request and repository variables
+        run: ./scripts/cloudrun-deploy.sh validate
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Check, migrate, deploy, and smoke test
+        run: ./scripts/cloudrun-deploy.sh deploy
