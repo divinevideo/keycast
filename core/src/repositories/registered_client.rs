@@ -383,9 +383,13 @@ fn matches_redirect_pattern(pattern: &str, uri: &str) -> bool {
         return false;
     }
 
-    // The wildcard segment must not contain '/' (prevents path traversal)
+    // The wildcard segment must stay within a single URL component and never
+    // terminate or rewrite the URL authority (prevents path traversal and
+    // host-escape attacks via '?', '#', '\\', '@', whitespace, or control chars).
     let matched_segment = &uri[prefix.len()..uri.len() - suffix.len()];
-    !matched_segment.contains('/')
+    !matched_segment
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#' | '\\' | '@') || c.is_whitespace() || c.is_control())
 }
 
 /// Public entry point that mirrors `matches_redirect_pattern`.
@@ -458,6 +462,49 @@ mod tests {
         assert!(!matches_redirect_pattern(
             "https://*.example.com/callback",
             "https://sub/domain.example.com/callback"
+        ));
+    }
+
+    #[test]
+    fn test_wildcard_rejects_authority_escape_characters() {
+        let subdomain = "https://*.openvine-app.pages.dev/callback";
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example?.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example#.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            r"https://evil.example\.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://user@evil.example.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example\t.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example\r\n.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example .openvine-app.pages.dev/callback"
+        ));
+
+        let localhost_port = "https://localhost:*/callback";
+        assert!(!matches_redirect_pattern(
+            localhost_port,
+            "https://localhost:x@evil.example?/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            localhost_port,
+            "https://localhost:x@evil.example/callback"
         ));
     }
 

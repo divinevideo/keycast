@@ -372,3 +372,85 @@ async fn registered_name_and_brand_copy_render_on_chooser_consent_and_login_scre
 
     cleanup_client(&pool, &client_id).await;
 }
+
+#[tokio::test]
+#[serial]
+async fn trusted_wildcard_client_rejects_authority_escape_redirect_uris() {
+    let (pool, keys) = setup().await;
+    let user = signed_in_user(&pool, &keys).await;
+    let subdomain_client = format!("trusted-wildcard-{}", Uuid::new_v4());
+    register_client(
+        &pool,
+        &subdomain_client,
+        "Trusted Wildcard",
+        "https://*.openvine-app.pages.dev/callback",
+        true,
+    )
+    .await;
+
+    let port_client = format!("trusted-port-{}", Uuid::new_v4());
+    register_client(
+        &pool,
+        &port_client,
+        "Trusted Port",
+        "https://localhost:*/callback",
+        true,
+    )
+    .await;
+
+    let attack_cases = [
+        (
+            &subdomain_client,
+            "https://evil.example?.openvine-app.pages.dev/callback",
+        ),
+        (
+            &subdomain_client,
+            "https://evil.example#.openvine-app.pages.dev/callback",
+        ),
+        (
+            &subdomain_client,
+            r"https://evil.example\.openvine-app.pages.dev/callback",
+        ),
+        (
+            &subdomain_client,
+            "https://user@evil.example.openvine-app.pages.dev/callback",
+        ),
+        (&port_client, "https://localhost:x@evil.example?/callback"),
+    ];
+
+    for (client_id, bad_uri) in attack_cases {
+        let (auth_state, producer) = common::create_test_auth_state(pool.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_str(&user.cookie).unwrap());
+        let request: AuthorizeRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "redirect_uri": bad_uri,
+            "scope": "policy:full",
+            "state": "s"
+        }))
+        .unwrap();
+        let result = authorize_get(
+            common::test_tenant(),
+            State(auth_state),
+            no_social_login(),
+            headers,
+            Query(request),
+        )
+        .await;
+        producer.abort();
+        assert!(
+            result.is_err(),
+            "trusted wildcard client must reject authority-escape URI {bad_uri}"
+        );
+    }
+
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM oauth_codes WHERE user_pubkey = $1")
+        .bind(&user.pubkey)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0, "rejected redirect URIs must issue no oauth_codes");
+
+    cleanup_client(&pool, &subdomain_client).await;
+    cleanup_client(&pool, &port_client).await;
+}
