@@ -2140,6 +2140,7 @@ pub struct RegisteredClientView {
     pub client_id: String,
     pub name: String,
     pub allowed_redirect_uris: Vec<String>,
+    pub is_trusted: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -2151,6 +2152,7 @@ impl From<RegisteredClient> for RegisteredClientView {
             client_id: c.client_id,
             name: c.name,
             allowed_redirect_uris: c.allowed_redirect_uris,
+            is_trusted: c.is_trusted,
             created_at: c.created_at.to_rfc3339(),
             updated_at: c.updated_at.to_rfc3339(),
         }
@@ -2190,6 +2192,7 @@ async fn record_registered_client_audit(
     let metadata = serde_json::json!({
         "name": client.name,
         "allowed_redirect_uris": client.allowed_redirect_uris,
+        "is_trusted": client.is_trusted,
     });
     let repo = AdminAuditEventRepository::new(pool.clone());
     if let Err(error) = repo
@@ -2228,10 +2231,12 @@ async fn record_registered_client_update_audit(
         "before": {
             "name": before.name,
             "allowed_redirect_uris": before.allowed_redirect_uris,
+            "is_trusted": before.is_trusted,
         },
         "after": {
             "name": after.name,
             "allowed_redirect_uris": after.allowed_redirect_uris,
+            "is_trusted": after.is_trusted,
         },
     });
     let repo = AdminAuditEventRepository::new(pool.clone());
@@ -2280,6 +2285,8 @@ pub struct CreateRegisteredClientRequest {
     pub client_id: String,
     pub name: String,
     pub allowed_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub is_trusted: bool,
 }
 
 /// POST /api/admin/registered-clients
@@ -2301,6 +2308,7 @@ pub async fn create_registered_client(
             req.client_id.trim(),
             req.name.trim(),
             &req.allowed_redirect_uris,
+            req.is_trusted,
         )
         .await
         .map_err(map_repo_error)?;
@@ -2329,6 +2337,9 @@ pub struct UpdateRegisteredClientRequest {
     /// When provided, this REPLACES the current list — patterns not present in
     /// the new list are removed.
     pub allowed_redirect_uris: Option<Vec<String>>,
+    /// Whether this client is trusted to auto-approve valid policy scopes for
+    /// authenticated users. Omit to keep existing.
+    pub is_trusted: Option<bool>,
 }
 
 /// PATCH /api/admin/registered-clients/:id
@@ -2343,9 +2354,9 @@ pub async fn update_registered_client(
         return Err(ApiError::forbidden("Full admin access required"));
     }
 
-    if req.name.is_none() && req.allowed_redirect_uris.is_none() {
+    if req.name.is_none() && req.allowed_redirect_uris.is_none() && req.is_trusted.is_none() {
         return Err(ApiError::bad_request(
-            "Provide at least one of: name, allowed_redirect_uris",
+            "Provide at least one of: name, allowed_redirect_uris, is_trusted",
         ));
     }
 
@@ -2356,6 +2367,7 @@ pub async fn update_registered_client(
             tenant.0.id,
             req.name.as_deref(),
             req.allowed_redirect_uris.as_deref(),
+            req.is_trusted,
         )
         .await
         .map_err(map_repo_error)?;

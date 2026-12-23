@@ -551,6 +551,7 @@ async fn create_allows_full_admin() {
     let v: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["client_id"].as_str().unwrap(), client_id.as_str());
     assert_eq!(v["name"].as_str().unwrap(), "Allowed Create");
+    assert_eq!(v["is_trusted"].as_bool(), Some(false));
     assert!(v["id"].as_i64().is_some());
     let uris = v["allowed_redirect_uris"].as_array().unwrap();
     assert_eq!(uris.len(), 1);
@@ -592,7 +593,7 @@ async fn update_allows_full_admin() {
         .as_i64()
         .expect("create response should include id") as i32;
 
-    let patch = serde_json::json!({ "name": "Updated Via HTTP" });
+    let patch = serde_json::json!({ "name": "Updated Via HTTP", "is_trusted": true });
     let response = app
         .oneshot(request(
             "PATCH",
@@ -608,6 +609,73 @@ async fn update_allows_full_admin() {
     assert_eq!(updated["id"].as_i64().unwrap() as i32, id);
     assert_eq!(updated["client_id"].as_str().unwrap(), client_id.as_str());
     assert_eq!(updated["name"].as_str().unwrap(), "Updated Via HTTP");
+    assert_eq!(updated["is_trusted"].as_bool(), Some(true));
+
+    cleanup_registered_client(&pool, &client_id).await;
+}
+
+#[tokio::test]
+async fn create_and_patch_is_trusted_only_allows_full_admin() {
+    let pool = common::setup_test_db().await;
+    let client_id = format!("http-trusted-{}", Uuid::new_v4());
+    cleanup_registered_client(&pool, &client_id).await;
+
+    let app = build_app(
+        create_test_auth_state(pool.clone()),
+        AuthConfig::full_admin(),
+    );
+
+    let create_payload = serde_json::json!({
+        "client_id": client_id,
+        "name": "Trusted Client",
+        "allowed_redirect_uris": ["https://trusted.example.com/cb"],
+        "is_trusted": true
+    });
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/admin/registered-clients",
+            Some(create_payload),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let created: serde_json::Value =
+        serde_json::from_str(&read_body_string(response).await).unwrap();
+    assert_eq!(created["is_trusted"].as_bool(), Some(true));
+    let id = created["id"].as_i64().unwrap() as i32;
+
+    // PATCH with only is_trusted should succeed and toggle the flag.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PATCH",
+            &format!("/admin/registered-clients/{id}"),
+            Some(serde_json::json!({ "is_trusted": false })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let updated: serde_json::Value =
+        serde_json::from_str(&read_body_string(response).await).unwrap();
+    assert_eq!(updated["is_trusted"].as_bool(), Some(false));
+    assert_eq!(updated["name"].as_str(), Some("Trusted Client"));
+
+    // GET list returns is_trusted on each client.
+    let response = app
+        .oneshot(request("GET", "/admin/registered-clients", None))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let list: serde_json::Value = serde_json::from_str(&read_body_string(response).await).unwrap();
+    let entry = list["clients"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"].as_i64() == Some(id as i64))
+        .expect("created client should appear in list");
+    assert_eq!(entry["is_trusted"].as_bool(), Some(false));
 
     cleanup_registered_client(&pool, &client_id).await;
 }

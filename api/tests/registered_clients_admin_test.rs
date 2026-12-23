@@ -42,6 +42,7 @@ async fn create_then_list_returns_row_for_tenant() {
                 "https://app.example.com/cb".to_string(),
                 "https://*.preview.example.com/cb".to_string(),
             ],
+            false,
         )
         .await
         .unwrap();
@@ -50,6 +51,7 @@ async fn create_then_list_returns_row_for_tenant() {
     assert_eq!(created.client_id, "test-client-1");
     assert_eq!(created.name, "Test Client 1");
     assert_eq!(created.allowed_redirect_uris.len(), 2);
+    assert!(!created.is_trusted);
 
     let listed = repo.list(TENANT_A).await.unwrap();
     assert!(
@@ -67,6 +69,7 @@ async fn list_is_scoped_per_tenant() {
         "tenant-a-client-x",
         "A",
         &["https://a.example.com/cb".to_string()],
+        false,
     )
     .await
     .unwrap();
@@ -75,6 +78,7 @@ async fn list_is_scoped_per_tenant() {
         "tenant-b-client-x",
         "B",
         &["https://b.example.com/cb".to_string()],
+        false,
     )
     .await
     .unwrap();
@@ -98,6 +102,7 @@ async fn create_duplicate_client_id_for_same_tenant_errors() {
         "test-dup",
         "First",
         &["https://example.com/cb".to_string()],
+        false,
     )
     .await
     .unwrap();
@@ -108,6 +113,7 @@ async fn create_duplicate_client_id_for_same_tenant_errors() {
             "test-dup",
             "Second",
             &["https://example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap_err();
@@ -127,6 +133,7 @@ async fn create_same_client_id_different_tenants_succeeds() {
         "test-shared-id",
         "A version",
         &["https://a.example.com/cb".to_string()],
+        false,
     )
     .await
     .unwrap();
@@ -135,6 +142,7 @@ async fn create_same_client_id_different_tenants_succeeds() {
         "test-shared-id",
         "B version",
         &["https://b.example.com/cb".to_string()],
+        false,
     )
     .await
     .expect("same client_id under a different tenant must be allowed");
@@ -145,7 +153,13 @@ async fn create_rejects_empty_redirect_uris() {
     let repo = fresh_repo(&["test-empty-uris"]).await;
 
     let err = repo
-        .create(TENANT_A, "test-empty-uris", "X", &Vec::<String>::new())
+        .create(
+            TENANT_A,
+            "test-empty-uris",
+            "X",
+            &Vec::<String>::new(),
+            false,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -160,7 +174,13 @@ async fn create_rejects_empty_client_id() {
     let repo = fresh_repo(&["test-empty-id"]).await;
 
     let err = repo
-        .create(TENANT_A, "", "X", &["https://example.com/cb".to_string()])
+        .create(
+            TENANT_A,
+            "",
+            "X",
+            &["https://example.com/cb".to_string()],
+            false,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -180,6 +200,7 @@ async fn create_rejects_empty_name() {
             "test-empty-name",
             "   ", // whitespace-only name
             &["https://example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap_err();
@@ -200,6 +221,7 @@ async fn create_rejects_multiple_asterisks_in_pattern() {
             "test-multi-star",
             "Test",
             &["https://*.foo.com/*/cb".to_string()],
+            false,
         )
         .await
         .unwrap_err();
@@ -220,6 +242,7 @@ async fn update_renames_and_replaces_uris() {
             "test-update",
             "Original",
             &["https://example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
@@ -233,6 +256,7 @@ async fn update_renames_and_replaces_uris() {
                 "https://example.com/cb".to_string(),
                 "https://*.preview.example.com/cb".to_string(),
             ]),
+            None,
         )
         .await
         .unwrap();
@@ -252,13 +276,14 @@ async fn update_cannot_cross_tenants() {
             "test-cross-tenant",
             "A",
             &["https://a.example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
 
     // Attempting to update from a different tenant id MUST return NotFound
     let err = repo
-        .update(created.id, TENANT_B, Some("hijacked"), None)
+        .update(created.id, TENANT_B, Some("hijacked"), None, None)
         .await
         .unwrap_err();
     assert!(
@@ -278,12 +303,19 @@ async fn update_rejects_empty_redirect_uris() {
             "test-update-empty",
             "X",
             &["https://example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
 
     let err = repo
-        .update(created.id, TENANT_A, None, Some(&Vec::<String>::new()))
+        .update(
+            created.id,
+            TENANT_A,
+            None,
+            Some(&Vec::<String>::new()),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -303,6 +335,7 @@ async fn delete_removes_row_and_is_tenant_scoped() {
             "test-delete",
             "X",
             &["https://example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
@@ -360,6 +393,7 @@ async fn create_trims_redirect_uri_whitespace() {
             "test-whitespace-client",
             "Test",
             &[" https://app.example.com/cb ".to_string()],
+            false,
         )
         .await
         .unwrap();
@@ -383,6 +417,7 @@ async fn update_trims_redirect_uri_whitespace() {
             "test-update-trim-client",
             "Test",
             &["https://app.example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
@@ -394,6 +429,7 @@ async fn update_trims_redirect_uri_whitespace() {
             TENANT_A,
             None,
             Some(&[" https://new.example.com/cb ".to_string()]),
+            None,
         )
         .await
         .unwrap();
@@ -415,6 +451,7 @@ async fn update_returns_before_and_after_snapshots() {
             "test-update-before-after",
             "Original",
             &["https://before.example.com/cb".to_string()],
+            false,
         )
         .await
         .unwrap();
@@ -425,6 +462,7 @@ async fn update_returns_before_and_after_snapshots() {
             TENANT_A,
             Some("Renamed"),
             Some(&["https://after.example.com/cb".to_string()]),
+            Some(true),
         )
         .await
         .unwrap();
@@ -434,6 +472,7 @@ async fn update_returns_before_and_after_snapshots() {
     assert_eq!(update.before.tenant_id, TENANT_A);
     assert_eq!(update.before.client_id, "test-update-before-after");
     assert_eq!(update.before.name, "Original");
+    assert!(!update.before.is_trusted);
     assert_eq!(
         update.before.allowed_redirect_uris,
         vec!["https://before.example.com/cb".to_string()]
@@ -444,6 +483,7 @@ async fn update_returns_before_and_after_snapshots() {
     assert_eq!(update.after.tenant_id, TENANT_A);
     assert_eq!(update.after.client_id, "test-update-before-after");
     assert_eq!(update.after.name, "Renamed");
+    assert!(update.after.is_trusted);
     assert_eq!(
         update.after.allowed_redirect_uris,
         vec!["https://after.example.com/cb".to_string()]
@@ -463,6 +503,7 @@ async fn delete_returns_deleted_row_for_audit() {
             "test-delete-returning",
             "Returning Test",
             &["https://example.com/cb".to_string()],
+            true,
         )
         .await
         .unwrap();
@@ -473,6 +514,7 @@ async fn delete_returns_deleted_row_for_audit() {
     assert_eq!(deleted.tenant_id, TENANT_A);
     assert_eq!(deleted.client_id, "test-delete-returning");
     assert_eq!(deleted.name, "Returning Test");
+    assert!(deleted.is_trusted);
     assert_eq!(
         deleted.allowed_redirect_uris,
         vec!["https://example.com/cb".to_string()]
@@ -481,4 +523,42 @@ async fn delete_returns_deleted_row_for_audit() {
     // And the row really is gone.
     let listed = repo.list(TENANT_A).await.unwrap();
     assert!(!listed.iter().any(|c| c.id == created.id));
+}
+
+#[tokio::test]
+async fn find_by_client_id_returns_row_with_is_trusted_and_scopes_by_tenant() {
+    let repo = fresh_repo(&["test-find-by-id"]).await;
+
+    let created = repo
+        .create(
+            TENANT_A,
+            "test-find-by-id",
+            "Trusted Display Name",
+            &["https://trusted.example.com/cb".to_string()],
+            true,
+        )
+        .await
+        .unwrap();
+
+    let found = repo
+        .find_by_client_id("test-find-by-id", TENANT_A)
+        .await
+        .unwrap()
+        .expect("client should be found in owning tenant");
+    assert_eq!(found.id, created.id);
+    assert_eq!(found.name, "Trusted Display Name");
+    assert!(found.is_trusted);
+
+    assert!(
+        repo.find_by_client_id("test-find-by-id", TENANT_B)
+            .await
+            .unwrap()
+            .is_none(),
+        "find_by_client_id must be tenant-scoped"
+    );
+    assert!(repo
+        .find_by_client_id("nonexistent-client", TENANT_A)
+        .await
+        .unwrap()
+        .is_none());
 }
