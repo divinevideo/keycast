@@ -4065,3 +4065,74 @@ async fn permission_loading_hardening_preserves_deliberately_empty_policy() {
     assert!(response.result.is_some());
     assert!(response.error.is_none());
 }
+
+#[tokio::test]
+#[serial]
+async fn test_social_policy_allows_nip22_comment_via_nostr_rpc() {
+    let pool = setup_db().await;
+    let tenant_id = create_test_tenant(&pool).await;
+    let (keys, pubkey) = create_test_user();
+    let manager = FileKeyManager::new().expect("Failed to create key manager");
+
+    insert_user(&pool, tenant_id, &pubkey).await;
+    create_personal_key(&pool, tenant_id, &pubkey, &keys, &manager).await;
+
+    let social_policy_id = policy_id_by_slug(&pool, "social").await;
+    let origin = format!("https://social-comments-{}.example.com", Uuid::new_v4());
+    let (_, bunker) = create_test_oauth_authorization(
+        &pool,
+        tenant_id,
+        &pubkey,
+        &origin,
+        Some(social_policy_id),
+        None,
+        None,
+    )
+    .await;
+
+    let token = build_self_signed_ucan(&keys, tenant_id, &origin, Some(&bunker)).await;
+    let state = create_test_auth_state(
+        pool.clone(),
+        Arc::new(Box::new(manager) as Box<dyn KeyManager>),
+    );
+
+    // Kind 1111 (NIP-22 comment) is allowed under policy:social.
+    let unsigned_comment =
+        EventBuilder::new(Kind::from(1111), "A NIP-22 comment").build(keys.public_key());
+    let response = invoke_nostr_rpc(
+        create_test_tenant_extractor(tenant_id),
+        state.clone(),
+        &format!("Bearer {token}"),
+        None,
+        NostrRpcRequest {
+            method: "sign_event".into(),
+            params: vec![serde_json::to_value(unsigned_comment).unwrap()],
+        },
+    )
+    .await
+    .expect("policy:social should allow signing kind 1111 via HTTP RPC");
+    assert!(response.error.is_none());
+    let signed_val = response.result.expect("signed event result");
+    let signed_event: nostr_sdk::Event =
+        serde_json::from_value(signed_val).expect("valid signed Nostr event");
+    assert_eq!(signed_event.kind, Kind::from(1111));
+    signed_event.verify().expect("valid signature");
+
+    // Kind 5 (deletion) remains denied under policy:social.
+    let unsigned_deletion = EventBuilder::new(Kind::from(5), "delete").build(keys.public_key());
+    let denied = invoke_nostr_rpc(
+        create_test_tenant_extractor(tenant_id),
+        state,
+        &format!("Bearer {token}"),
+        None,
+        NostrRpcRequest {
+            method: "sign_event".into(),
+            params: vec![serde_json::to_value(unsigned_deletion).unwrap()],
+        },
+    )
+    .await;
+    assert!(
+        matches!(denied, Err(RpcError::Auth(AuthError::Forbidden(ref message))) if message == "Operation denied by policy"),
+        "policy:social must still refuse disallowed kinds like kind 5: {denied:?}"
+    );
+}
