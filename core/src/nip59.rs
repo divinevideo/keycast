@@ -1,6 +1,7 @@
 // ABOUTME: NIP-59 gift wrap construction and opening on top of the bounded NIP-44 entry point
 // ABOUTME: nostr 0.44 builds and opens wraps itself, which caps a wrap's outer layer at 65,408 bytes
 
+use crate::dm_notify::NotifyTarget;
 use crate::nip44::{self, Nip44Error};
 use nostr_sdk::nips::nip59::{UnwrappedGift, RANGE_RANDOM_TIMESTAMP_TWEAK};
 use nostr_sdk::{Event, EventBuilder, JsonUtil, Keys, Kind, PublicKey, Tag, Timestamp};
@@ -34,6 +35,20 @@ pub enum GiftUnwrapError {
 /// key, the way [`EventBuilder::gift_wrap_from_seal`] does, but encrypting
 /// through [`nip44::encrypt`] so a seal over 65,408 bytes still fits.
 pub fn gift_wrap_from_seal(receiver: &PublicKey, seal: &Event) -> Result<Event, GiftWrapError> {
+    gift_wrap_from_seal_with_notify(receiver, seal, None).map(|(wrap, _)| wrap)
+}
+
+/// Builds the wrap as [`gift_wrap_from_seal`] does and, when `notify` is
+/// given, also signs that wrap's DM notify proof with the same ephemeral key
+/// before the key is dropped. Nothing else can sign it afterwards.
+///
+/// The proof is best effort: if it cannot be signed the wrap is still
+/// returned, without one.
+pub fn gift_wrap_from_seal_with_notify(
+    receiver: &PublicKey,
+    seal: &Event,
+    notify: Option<&NotifyTarget>,
+) -> Result<(Event, Option<Event>), GiftWrapError> {
     if seal.kind != Kind::Seal {
         return Err(GiftWrapError::NotSeal(seal.kind.as_u16()));
     }
@@ -41,11 +56,15 @@ pub fn gift_wrap_from_seal(receiver: &PublicKey, seal: &Event) -> Result<Event, 
     let ephemeral = Keys::generate();
     let content = nip44::encrypt(ephemeral.secret_key(), receiver, &seal.as_json())?;
 
-    EventBuilder::new(Kind::GiftWrap, content)
+    let wrap = EventBuilder::new(Kind::GiftWrap, content)
         .tags([Tag::public_key(*receiver)])
         .custom_created_at(Timestamp::tweaked(RANGE_RANDOM_TIMESTAMP_TWEAK))
         .sign_with_keys(&ephemeral)
-        .map_err(|e| GiftWrapError::Sign(e.to_string()))
+        .map_err(|e| GiftWrapError::Sign(e.to_string()))?;
+    let proof = notify.and_then(|target| {
+        crate::dm_notify::sign_notify_proof(&ephemeral, &wrap, target, Timestamp::now())
+    });
+    Ok((wrap, proof))
 }
 
 /// Opens a gift wrap addressed to `keys`, the way [`UnwrappedGift::from_gift_wrap`]
@@ -261,5 +280,55 @@ mod tests {
             unwrap_gift(&keys, &event),
             Err(GiftUnwrapError::NotGiftWrap)
         ));
+    }
+
+    fn notify_target() -> crate::dm_notify::NotifyTarget {
+        let allowlist = crate::dm_notify::NotifyHostAllowlist::parse("relay.divine.video");
+        crate::dm_notify::NotifyTarget::validate(
+            "https://relay.divine.video/api/dm/notify",
+            &"ab".repeat(32),
+            &allowlist,
+        )
+        .expect("valid target")
+    }
+
+    #[test]
+    fn signs_the_notify_proof_with_the_wraps_own_ephemeral_key() {
+        let (sender, receiver) = (Keys::generate(), Keys::generate());
+        let rumor = rumor_from(&sender, &receiver.public_key(), "hi");
+        let seal = seal_signed_by(&sender, &receiver.public_key(), &rumor);
+        let before = Timestamp::now().as_secs();
+
+        let (wrap, proof) =
+            gift_wrap_from_seal_with_notify(&receiver.public_key(), &seal, Some(&notify_target()))
+                .unwrap();
+
+        wrap.verify().unwrap();
+        let proof = proof.expect("a proof is signed when notify is given");
+        proof.verify().unwrap();
+        assert_eq!(proof.pubkey, wrap.pubkey);
+        assert_eq!(proof.kind, Kind::HttpAuth);
+        let expected_payload = crate::dm_notify::payload_hash(&crate::dm_notify::notify_body(
+            &wrap.id.to_hex(),
+            &"ab".repeat(32),
+        ));
+        assert!(proof
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["payload", expected_payload.as_str()]));
+        // The proof carries the signing time, not the wrap's randomized one.
+        assert!(proof.created_at.as_secs() >= before);
+        assert_eq!(unwrap_gift(&receiver, &wrap).unwrap().rumor.content, "hi");
+    }
+
+    #[test]
+    fn builds_no_proof_without_a_notify_target() {
+        let receiver = Keys::generate();
+
+        let (wrap, proof) =
+            gift_wrap_from_seal_with_notify(&receiver.public_key(), &seal_of(10), None).unwrap();
+
+        wrap.verify().unwrap();
+        assert!(proof.is_none());
     }
 }
