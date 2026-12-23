@@ -39,6 +39,7 @@ fn kind_to_friendly_name(kind: u16) -> &'static str {
         22 => "Upload videos",
         44 => "Send and read private messages",
         1059 => "Send and read private messages",
+        1111 => "Post comments",
         9735 => "Send zaps",
         10002 => "Set your relay list",
         10011 => "Update your linked accounts",
@@ -147,4 +148,32 @@ impl CustomPermission for AllowedKinds {
 fn test_default() {
     let config = AllowedKindsConfig::default();
     assert!(config.allowed_kinds.is_none());
+}
+
+#[test]
+fn test_kind_1111_comment_can_sign_and_display() {
+    let perm = AllowedKinds {
+        config: AllowedKindsConfig {
+            allowed_kinds: Some(vec![1, 1111]),
+        },
+    };
+    let pubkey = nostr_sdk::Keys::generate().public_key();
+    let comment = UnsignedEvent::new(
+        pubkey,
+        nostr_sdk::Timestamp::now(),
+        nostr_sdk::Kind::from(1111),
+        Vec::new(),
+        "hello",
+    );
+    let deletion = UnsignedEvent::new(
+        pubkey,
+        nostr_sdk::Timestamp::now(),
+        nostr_sdk::Kind::from(5),
+        Vec::new(),
+        "",
+    );
+
+    assert!(perm.can_sign(&comment));
+    assert!(!perm.can_sign(&deletion));
+    assert_eq!(perm.display().description, "Post notes, Post comments");
 }
