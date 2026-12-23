@@ -414,6 +414,8 @@ async fn nostr_rpc_inner(
                     &batch.rumor,
                     &batch.recipients,
                 )?;
+                // Restricted accounts send plain moderation replies only, no DM alerts.
+                drop_notify_targets(&mut batch.recipients);
             }
 
             if verified_minor {
@@ -886,11 +888,11 @@ fn enforce_restricted_dm_send(
     handler: &Arc<HttpRpcHandler>,
     moderation: &[PublicKey],
     rumor: &UnsignedEvent,
-    recipients: &[Result<PublicKey, ()>],
+    recipients: &[Result<WrapRecipient, ()>],
 ) -> Result<(), RpcError> {
     let parsed: Option<Vec<PublicKey>> = recipients
         .iter()
-        .map(|recipient| recipient.as_ref().ok().copied())
+        .map(|recipient| recipient.as_ref().ok().map(|r| r.pubkey))
         .collect();
     let decision = match parsed {
         None => Err("malformed recipient".to_string()),
