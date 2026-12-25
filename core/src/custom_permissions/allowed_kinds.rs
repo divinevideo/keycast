@@ -12,8 +12,9 @@ use std::collections::HashSet;
 pub struct AllowedKindsConfig {
     pub allowed_kinds: Option<Vec<u16>>,
     /// Refuse all decryption, so an app can send private messages but never read
-    /// them. Decryption is allowed when this is absent.
-    #[serde(default)]
+    /// them. Decryption is allowed when this is absent. Stored only when true, so
+    /// other configs keep the shape that existing readers expect.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deny_decrypt: bool,
 }
 
@@ -242,6 +243,23 @@ mod deny_decrypt_tests {
                 .unwrap()
                 .can_decrypt("ciphertext", &them, &us));
         }
+    }
+
+    // New teams store the default config, and the web app reads it back.
+    #[test]
+    fn deny_decrypt_is_stored_only_when_true() {
+        assert_eq!(
+            serde_json::to_value(AllowedKindsConfig::default()).unwrap(),
+            serde_json::json!({"allowed_kinds": null})
+        );
+        assert_eq!(
+            serde_json::to_value(AllowedKindsConfig {
+                allowed_kinds: Some(vec![13]),
+                deny_decrypt: true,
+            })
+            .unwrap(),
+            serde_json::json!({"allowed_kinds": [13], "deny_decrypt": true})
+        );
     }
 
     // A typo in the value must not quietly leave decryption allowed.
