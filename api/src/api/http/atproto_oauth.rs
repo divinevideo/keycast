@@ -27,7 +27,7 @@ use super::atproto_oauth_replay::{
     reserve_client_assertion_jti, reserve_dpop_proof_jti, ReplayReservationError,
     CLIENT_ASSERTION_MAX_EXP_SKEW_SECONDS, DPOP_MAX_IAT_SKEW_SECONDS,
 };
-use super::auth::{extract_user_from_token, generate_secure_token, AuthError};
+use super::auth::{extract_user_for_authorization_management, generate_secure_token, AuthError};
 
 const PAR_EXPIRY_MINUTES: i64 = 10;
 const AUTH_CODE_EXPIRY_MINUTES: i64 = 5;
@@ -1101,13 +1101,14 @@ pub async fn authorize(
         return Err(AuthError::BadRequest("Expired request_uri".to_string()));
     }
 
-    let user_pubkey = match extract_user_from_token(&headers, session.tenant_id).await {
-        Ok(user_pubkey) => user_pubkey,
-        Err(AuthError::MissingToken | AuthError::InvalidToken) => {
-            return Ok(redirect_to_login(&request.request_uri).into_response());
-        }
-        Err(error) => return Err(error),
-    };
+    let user_pubkey =
+        match extract_user_for_authorization_management(&headers, session.tenant_id).await {
+            Ok(user_pubkey) => user_pubkey,
+            Err(AuthError::MissingToken | AuthError::InvalidToken) => {
+                return Ok(redirect_to_login(&request.request_uri).into_response());
+            }
+            Err(error) => return Err(error),
+        };
 
     let user_did = ready_atproto_identity(&pool, session.tenant_id, &user_pubkey)
         .await?

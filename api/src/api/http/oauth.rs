@@ -669,14 +669,7 @@ pub async fn auth_status(
     let pool = &auth_state.state.db;
 
     // Extract and validate UCAN from cookie (async)
-    let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
-        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
-            .await
-            .ok()
-            .map(|(pubkey, _, _, _)| pubkey)
-    } else {
-        None
-    };
+    let user_pubkey = super::auth::browser_session_user(&headers, tenant_id).await;
 
     if let Some(user_pubkey) = user_pubkey {
         // Query user from database - user must exist for session to be valid
@@ -761,14 +754,7 @@ pub async fn authorize_get(
         .unwrap_or(&params.client_id);
 
     // Check if user is authenticated via cookie and extract pubkey
-    let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
-        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
-            .await
-            .ok()
-            .map(|(pubkey, _redirect_origin, _bunker_pubkey, _ucan)| pubkey)
-    } else {
-        None
-    };
+    let user_pubkey = super::auth::browser_session_user(&headers, tenant_id).await;
 
     // Handle prompt=login: force fresh login by clearing cookie
     let force_login = params.prompt.as_deref() == Some("login");
@@ -2609,15 +2595,9 @@ pub async fn authorize_post(
     let tenant_id = tenant.0.id;
 
     // Extract user public key from UCAN cookie (async)
-    let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
-        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
-            .await
-            .ok()
-            .map(|(pubkey, _, _, _)| pubkey)
-    } else {
-        None
-    }
-    .ok_or(OAuthError::Unauthorized)?;
+    let user_pubkey = super::auth::browser_session_user(&headers, tenant_id)
+        .await
+        .ok_or(OAuthError::Unauthorized)?;
 
     // Generate authorization code
     let code: String = rand::thread_rng()

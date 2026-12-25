@@ -189,6 +189,23 @@ pub fn is_server_signed(ucan: &Ucan) -> bool {
     }
 }
 
+/// Check if a validated UCAN is an access token issued to a connected app.
+///
+/// `/oauth/token` signs access tokens with the server key and names the authorization in
+/// `bunker_pubkey`. Such a token acts within that authorization's policy, so routes that
+/// need the person's own sign-in refuse it. First-party authorizations are the exception.
+/// Sessions are signed by the account's own key or carry no `bunker_pubkey`, so any new
+/// token for an app must carry it.
+pub fn is_third_party_access_token(ucan: &Ucan) -> bool {
+    let fact = |name: &str| ucan.facts().iter().find_map(|fact| fact.get(name));
+    let is_user_signed = ucan.issuer() == ucan.audience();
+    let is_first_party = fact("first_party")
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false);
+
+    fact("bunker_pubkey").is_some() && !is_user_signed && !is_first_party
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +428,69 @@ mod tests {
             let token = token_with_issuer(&issuer).await;
             let result = validate_ucan_token(&format!("Bearer {token}"), 1).await;
             assert!(result.is_err(), "issuer {issuer:?} must be rejected");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_app_tokens_without_first_party_status_are_third_party() {
+        let account = Keys::generate();
+        let server = Keys::generate();
+        let app = serde_json::json!("0".repeat(64));
+        for (kind, issuer, facts, expected) in [
+            (
+                "app token",
+                &server,
+                serde_json::json!({"bunker_pubkey": app}),
+                true,
+            ),
+            (
+                "app token marked not first-party",
+                &server,
+                serde_json::json!({"bunker_pubkey": app, "first_party": false}),
+                true,
+            ),
+            (
+                "app token with a malformed first-party fact",
+                &server,
+                serde_json::json!({"bunker_pubkey": app, "first_party": "true"}),
+                true,
+            ),
+            (
+                "app token with a malformed bunker fact",
+                &server,
+                serde_json::json!({"bunker_pubkey": 1}),
+                true,
+            ),
+            (
+                "first-party token",
+                &server,
+                serde_json::json!({"bunker_pubkey": app, "first_party": true}),
+                false,
+            ),
+            (
+                "server-signed session",
+                &server,
+                serde_json::json!({}),
+                false,
+            ),
+            (
+                "session signed by the account",
+                &account,
+                serde_json::json!({"bunker_pubkey": app}),
+                false,
+            ),
+        ] {
+            let ucan = UcanBuilder::default()
+                .issued_by(&NostrKeyMaterial::from_keys(issuer.clone()))
+                .for_audience(&nostr_pubkey_to_did(&account.public_key()))
+                .with_lifetime(3600)
+                .with_fact(facts)
+                .build()
+                .unwrap()
+                .sign()
+                .await
+                .unwrap();
+            assert_eq!(is_third_party_access_token(&ucan), expected, "{kind}");
         }
     }
 
