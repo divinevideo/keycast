@@ -511,6 +511,15 @@ pub async fn add_policy(
             permission
                 .to_custom_permission()
                 .map_err(|_| ApiError::bad_request("Invalid permission configuration"))?;
+            // Held for the same reason: older revisions ignore `deny_decrypt` and decrypt.
+            if p.identifier == "allowed_kinds"
+                && serde_json::from_value::<AllowedKindsConfig>(p.config.clone())
+                    .is_ok_and(|config| config.deny_decrypt)
+            {
+                return Err(ApiError::bad_request(
+                    "Refusing decryption is not currently available for team policies",
+                ));
+            }
             Ok((p.identifier, p.config))
         })
         .collect::<ApiResult<Vec<_>>>()?;

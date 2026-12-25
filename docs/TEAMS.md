@@ -36,7 +36,7 @@ Policies restrict what team members can do with shared keys:
 
 | Policy | Description |
 |--------|-------------|
-| `allowed_kinds` | Restrict which event kinds can be signed (e.g., only kind 1 notes). `"deny_decrypt": true` also refuses all decryption |
+| `allowed_kinds` | Restrict which event kinds can be signed (e.g., only kind 1 notes) |
 | `content_filter` | Filter events by content regex patterns |
 | `encrypt_to_self` | Restrict encryption/decryption to user's own pubkey |
 
