@@ -566,6 +566,8 @@ Exchange authorization code for bunker URL.
 
 These endpoints, `POST /api/user/bunker/create`, and `POST /api/oauth/connect` accept a login session or a first-party (headless flow) access token. Access tokens issued to other OAuth clients get `403 Forbidden` (`401` on `/api/oauth/connect`).
 
+`POST /api/user/bunker/create` takes an optional `policy_slug` from `GET /api/policies`. An unknown one gets `400 Bad Request`. Leaving it out grants full access.
+
 #### `GET /api/user/sessions`
 
 List all active bunker sessions for authenticated user.

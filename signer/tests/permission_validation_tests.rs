@@ -1235,3 +1235,66 @@ async fn challenge_policy_nip46_enforces_signing_and_crypto_boundaries() {
         matches!(handler.validate_permissions_for_decrypt("payload",&keys.public_key()).await,Err(keycast_signer::SignerError::PermissionDenied(ref message)) if message=="Blocked by 'challenge_actions' policy")
     );
 }
+
+/// An app that only sends messages must not be able to read the account's inbox.
+#[tokio::test]
+async fn deny_decrypt_policy_sends_messages_but_cannot_read_them() {
+    let pool = setup_test_db().await;
+    let key_manager = FileKeyManager::new().expect("Failed to create key manager");
+    let (policy_id, _) = create_policy_with_permissions(
+        &pool,
+        1,
+        vec![(
+            "allowed_kinds",
+            json!({"allowed_kinds": [13, 1111], "deny_decrypt": true}),
+        )],
+    )
+    .await;
+    let (auth, keys) = create_oauth_authorization(&pool, 1, Some(policy_id), &key_manager).await;
+    let handler = Nip46Handler::new_for_test(
+        keys.clone(),
+        keys.clone(),
+        auth.secret_hash.clone(),
+        auth.id,
+        1,
+        true,
+        pool.clone(),
+    );
+
+    for kind in [13, 1111] {
+        let event = EventBuilder::new(Kind::from(kind), "hello").build(keys.public_key());
+        let signed = handler
+            .sign_event_direct(event)
+            .await
+            .expect("allowed kind signs");
+        assert_eq!(signed.pubkey, keys.public_key());
+    }
+    for kind in [0, 1, 3, 5, 1059, 22242, 27235] {
+        let event = EventBuilder::new(Kind::from(kind), "hello").build(keys.public_key());
+        let error = handler
+            .sign_event_direct(event)
+            .await
+            .expect_err("other kinds are refused");
+        assert!(
+            matches!(
+                error.downcast_ref::<keycast_signer::SignerError>(),
+                Some(keycast_signer::SignerError::PermissionDenied(_))
+            ),
+            "kind {kind} must fail at the permission gate"
+        );
+    }
+
+    let other = Keys::generate().public_key();
+    handler
+        .validate_permissions_for_encrypt("hello", &other)
+        .await
+        .expect("sending is allowed");
+    for sender in [other, keys.public_key()] {
+        assert!(matches!(
+            handler
+                .validate_permissions_for_decrypt("ciphertext", &sender)
+                .await,
+            Err(keycast_signer::SignerError::PermissionDenied(_))
+        ));
+    }
+}

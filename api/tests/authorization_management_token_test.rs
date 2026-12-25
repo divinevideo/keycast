@@ -163,6 +163,14 @@ impl Harness {
     }
 
     async fn create_bunker(&self, headers: HeaderMap) -> StatusCode {
+        self.create_bunker_with_policy(headers, None).await
+    }
+
+    async fn create_bunker_with_policy(
+        &self,
+        headers: HeaderMap,
+        policy_slug: Option<&str>,
+    ) -> StatusCode {
         create_bunker(
             common::test_tenant(),
             State(self.auth_state.clone()),
@@ -170,7 +178,7 @@ impl Harness {
             Json(CreateBunkerRequest {
                 app_name: "Manual".to_string(),
                 origin: None,
-                policy_slug: None,
+                policy_slug: policy_slug.map(str::to_string),
             }),
         )
         .await
@@ -381,6 +389,36 @@ async fn first_party_access_token_can_manage_authorizations() {
     assert_eq!(
         harness
             .revoke(bearer(&token), &account.app_bunker_pubkey)
+            .await,
+        StatusCode::OK
+    );
+    assert_eq!(harness.active_authorizations(&account).await, before + 1);
+
+    harness.cleanup(&account).await;
+}
+
+/// Asking for a policy the server doesn't have must fail, not grant full access.
+#[tokio::test]
+async fn create_bunker_refuses_an_unknown_policy() {
+    let harness = Harness::new().await;
+    let account = harness.seed_account().await;
+    let token = user_signed_token(&account, None).await;
+    let before = harness.active_authorizations(&account).await;
+
+    for slug in ["no-such-policy", ""] {
+        assert_eq!(
+            harness
+                .create_bunker_with_policy(session_cookie(&token), Some(slug))
+                .await,
+            StatusCode::BAD_REQUEST,
+            "policy {slug:?}"
+        );
+    }
+    assert_eq!(harness.active_authorizations(&account).await, before);
+
+    assert_eq!(
+        harness
+            .create_bunker_with_policy(session_cookie(&token), Some("readonly"))
             .await,
         StatusCode::OK
     );

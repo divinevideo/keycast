@@ -1753,6 +1753,17 @@ pub async fn create_bunker(
     let redirect_origin = req.origin.clone().unwrap_or_default();
     let display_name = &req.app_name;
 
+    // No policy means full access, so an unknown one must fail instead of becoming none.
+    let policy_id: Option<i32> = match req.policy_slug {
+        Some(ref slug) => Some(
+            PolicyRepository::new(pool.clone())
+                .find_id_by_slug(slug)
+                .await?
+                .ok_or_else(|| AuthError::BadRequest(format!("Unknown policy '{slug}'")))?,
+        ),
+        None => None,
+    };
+
     tracing::info!(
         "Creating manual bunker for user: {} in tenant: {}, redirect_origin: {}",
         user_pubkey,
@@ -1781,14 +1792,6 @@ pub async fn create_bunker(
         })?;
     let connection_secret = secret_pair.secret;
     let secret_hash = secret_pair.hash;
-
-    // Look up policy_id from slug if provided
-    let policy_repo = PolicyRepository::new(pool.clone());
-    let policy_id: Option<i32> = if let Some(ref slug) = req.policy_slug {
-        policy_repo.find_id_by_slug(slug).await?
-    } else {
-        None
-    };
 
     // Derive bunker key using HKDF with secret_hash as entropy (privacy: bunker_pubkey ≠ user_pubkey)
     // The bunker key is derived at runtime - not stored in DB - avoiding extra KMS roundtrips
