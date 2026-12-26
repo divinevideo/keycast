@@ -171,7 +171,10 @@ pub fn api_routes(
 
     let atproto_oauth_routes = Router::new()
         .route("/atproto/oauth/par", post(atproto_oauth::par))
-        .route("/atproto/oauth/authorize", get(atproto_oauth::authorize))
+        .route(
+            "/atproto/oauth/authorize",
+            get(atproto_oauth::authorize).post(atproto_oauth::authorize_decision),
+        )
         .route("/atproto/oauth/token", post(atproto_oauth::token))
         .layer(public_cors.clone())
         .with_state(pool.clone());

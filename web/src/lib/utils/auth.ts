@@ -139,9 +139,6 @@ async function nip07Login(): Promise<string | null> {
             const data = await response.json();
             setCurrentUser(data.pubkey, 'nip07');
             return data.pubkey;
-        } else if (response.status === 403) {
-            toast.error("Your pubkey is not authorized for admin access");
-            return null;
         } else {
             const error = await response.json().catch(() => ({ error: response.statusText }));
             toast.error(error.error || "Login failed");

@@ -134,6 +134,8 @@ impl AtprotoOAuthSessionRepository {
         .map_err(Into::into)
     }
 
+    /// Approve a request once. `None` means it is unknown, revoked, expired or
+    /// already approved.
     pub async fn approve_request(
         &self,
         request_uri: &str,
@@ -147,6 +149,8 @@ impl AtprotoOAuthSessionRepository {
                  approved_at = NOW()
              WHERE request_uri = $1
                AND revoked_at IS NULL
+               AND approved_at IS NULL
+               AND par_expires_at > NOW()
              RETURNING *",
         )
         .bind(request_uri)

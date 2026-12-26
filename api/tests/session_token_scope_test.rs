@@ -44,7 +44,6 @@ enum SentAs {
 
 struct Reply {
     status: StatusCode,
-    location: Option<String>,
     body: String,
 }
 
@@ -81,10 +80,6 @@ async fn send(
         .unwrap();
     Reply {
         status: response.status(),
-        location: response
-            .headers()
-            .get(header::LOCATION)
-            .map(|value| value.to_str().unwrap().to_string()),
         body: String::from_utf8_lossy(&response.into_body().collect().await.unwrap().to_bytes())
             .into_owned(),
     }
@@ -325,11 +320,9 @@ async fn sign_in_routes_accept_sessions_and_first_party_tokens_only() {
                 urlencoding::encode(&request_uri)
             );
             let reply = send(&app, "GET", &path, credential, Value::Null).await;
-            assert_eq!(reply.status, StatusCode::SEE_OTHER, "{kind} {sent_as:?}");
-            assert!(reply
-                .location
-                .unwrap()
-                .starts_with("https://client.example/callback?code="));
+            assert_eq!(reply.status, StatusCode::OK, "{kind} {sent_as:?}");
+            assert!(reply.body.contains(r#"value="approve""#), "{kind} is asked");
+            assert!(!atproto_approved(&pool, &request_uri).await);
 
             for path in ["/teams", "/admin/status", "/admin/token"] {
                 let reply = send(&app, "GET", path, credential, Value::Null).await;

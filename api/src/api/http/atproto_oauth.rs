@@ -1,7 +1,7 @@
 use axum::{
     extract::{Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode},
-    response::{IntoResponse, Redirect},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
     Form, Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -10,7 +10,7 @@ use jwt_simple::algorithms::ECDSAP256kKeyPairLike;
 use jwt_simple::prelude::{Claims, Duration as JwtDuration, ES256kKeyPair};
 use keycast_core::repositories::{
     AtprotoOAuthSession, AtprotoOAuthSessionRepository, CreateAtprotoOAuthSessionParams,
-    IssueAtprotoTokensParams,
+    IssueAtprotoTokensParams, UserRepository,
 };
 use keycast_core::types::refresh_token::hash_refresh_token;
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
@@ -22,12 +22,14 @@ use std::time::Duration as StdDuration;
 
 use crate::api::tenant::{get_or_create_tenant, TenantError};
 
-use super::atproto_oauth_metadata::authorization_server_origin;
+use super::approval_page::{approval_page, destination};
+use super::atproto_oauth_metadata::{app_origin, authorization_server_origin};
 use super::atproto_oauth_replay::{
     reserve_client_assertion_jti, reserve_dpop_proof_jti, ReplayReservationError,
     CLIENT_ASSERTION_MAX_EXP_SKEW_SECONDS, DPOP_MAX_IAT_SKEW_SECONDS,
 };
 use super::auth::{extract_user_for_authorization_management, generate_secure_token, AuthError};
+use super::html_safety::{escape_attr, escape_html};
 
 const PAR_EXPIRY_MINUTES: i64 = 10;
 const AUTH_CODE_EXPIRY_MINUTES: i64 = 5;
@@ -59,6 +61,21 @@ pub struct ParResponse {
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeRequest {
     pub request_uri: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    Approve,
+    Deny,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AuthorizeDecision {
+    pub request_uri: String,
+    /// The account the page showed, so a change of account since then is caught.
+    pub account: String,
+    pub decision: Decision,
 }
 
 #[derive(Debug, Deserialize)]
@@ -202,12 +219,14 @@ fn pkce_challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(digest)
 }
 
-fn redirect_to_login(request_uri: &str) -> Redirect {
+const AUTHORIZE_PATH: &str = "/api/atproto/oauth/authorize";
+
+fn login_link(request_uri: &str) -> String {
     let path = format!(
-        "/api/atproto/oauth/authorize?request_uri={}",
+        "{AUTHORIZE_PATH}?request_uri={}",
         urlencoding::encode(request_uri)
     );
-    Redirect::to(&format!("/login?redirect={}", urlencoding::encode(&path)))
+    format!("/login?redirect={}", urlencoding::encode(&path))
 }
 
 fn atproto_jwt_key() -> Result<ES256kKeyPair, AuthError> {
@@ -442,6 +461,11 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn ensure_secure_or_loopback_url(url: &reqwest::Url, label: &str) -> Result<(), AuthError> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(AuthError::BadRequest(format!(
+            "{label} must not contain a username or password"
+        )));
+    }
     match url.scheme() {
         "https" => Ok(()),
         "http" => {
@@ -881,12 +905,35 @@ async fn verify_client_assertion(
     ))
 }
 
+/// Without a metadata document nothing lists where a client may send people, so
+/// they can only go back to the site that is asking. Local development clients
+/// may use any loopback address, as the ATProto profile allows.
+fn validate_undocumented_redirect(client_id: &str, redirect_uri: &str) -> Result<(), AuthError> {
+    let rejected = || {
+        AuthError::BadRequest(
+            "redirect_uri must be on the client_id site unless client metadata lists it"
+                .to_string(),
+        )
+    };
+    let client = reqwest::Url::parse(client_id).map_err(|_| rejected())?;
+    let redirect = reqwest::Url::parse(redirect_uri).map_err(|_| rejected())?;
+    ensure_secure_or_loopback_url(&client, "client_id")?;
+    ensure_secure_or_loopback_url(&redirect, "redirect_uri")?;
+    let loopback = |url: &reqwest::Url| url.host_str().is_some_and(is_loopback_host);
+    if client.origin() == redirect.origin() || (loopback(&client) && loopback(&redirect)) {
+        Ok(())
+    } else {
+        Err(rejected())
+    }
+}
+
 async fn validate_par_client_binding(request: &ParRequest) -> Result<ClientAuthBinding, AuthError> {
     let require_metadata =
         request.client_assertion_type.is_some() || request.client_assertion.is_some();
     let metadata = fetch_client_metadata(&request.client_id, require_metadata).await?;
     let Some(metadata) = metadata else {
         unexpected_client_assertion(&request.client_assertion_type, &request.client_assertion)?;
+        validate_undocumented_redirect(&request.client_id, &request.redirect_uri)?;
         return Ok(ClientAuthBinding::None);
     };
     validate_metadata_redirect(&metadata, &request.redirect_uri)?;
@@ -1086,64 +1133,181 @@ pub async fn par(
     )
 }
 
+/// A pushed request that is still waiting for someone to decide.
+async fn open_request(
+    repo: &AtprotoOAuthSessionRepository,
+    request_uri: &str,
+) -> Result<AtprotoOAuthSession, AuthError> {
+    let session = repo
+        .find_by_request_uri(request_uri)
+        .await?
+        .ok_or_else(|| AuthError::BadRequest("Unknown request_uri".to_string()))?;
+    if session.par_expires_at <= Utc::now() {
+        return Err(AuthError::BadRequest("Expired request_uri".to_string()));
+    }
+    if session.approved_at.is_some() {
+        return Err(AuthError::BadRequest(
+            "This request has already been answered".to_string(),
+        ));
+    }
+    Ok(session)
+}
+
+/// Where to send the person, and the answer the app gets.
+fn callback(
+    session: &AtprotoOAuthSession,
+    answer: (&str, &str),
+) -> Result<reqwest::Url, AuthError> {
+    let mut url = reqwest::Url::parse(&session.redirect_uri)
+        .map_err(|error| AuthError::BadRequest(format!("Invalid redirect_uri: {error}")))?;
+    {
+        let mut pairs = url.query_pairs_mut();
+        pairs.append_pair(answer.0, answer.1);
+        if let Some(state) = session.state.as_deref() {
+            pairs.append_pair("state", state);
+        }
+        pairs.append_pair("iss", &authorization_server_origin());
+    }
+    Ok(url)
+}
+
+/// Show what is being asked for. Opening a link must never approve anything, so
+/// only [`authorize_decision`] can.
 pub async fn authorize(
     State(pool): State<PgPool>,
     headers: HeaderMap,
     Query(request): Query<AuthorizeRequest>,
-) -> Result<impl IntoResponse, AuthError> {
+) -> Result<Response, AuthError> {
     let repo = AtprotoOAuthSessionRepository::new(pool.clone());
-    let session = repo
-        .find_by_request_uri(&request.request_uri)
-        .await?
-        .ok_or_else(|| AuthError::BadRequest("Unknown request_uri".to_string()))?;
-
-    if session.par_expires_at <= Utc::now() {
-        return Err(AuthError::BadRequest("Expired request_uri".to_string()));
-    }
-
+    let session = open_request(&repo, &request.request_uri).await?;
+    let login = login_link(&request.request_uri);
     let user_pubkey =
         match extract_user_for_authorization_management(&headers, session.tenant_id).await {
             Ok(user_pubkey) => user_pubkey,
             Err(AuthError::MissingToken | AuthError::InvalidToken) => {
-                return Ok(redirect_to_login(&request.request_uri).into_response());
+                return Ok(Redirect::to(&login).into_response());
             }
             Err(error) => return Err(error),
         };
+    let user_did = approvable_identity(&pool, session.tenant_id, &user_pubkey).await?;
+    let email = UserRepository::new(pool)
+        .get_account_status(&user_pubkey, session.tenant_id)
+        .await?
+        .and_then(|account| account.email);
 
-    let user_did = ready_atproto_identity(&pool, session.tenant_id, &user_pubkey)
+    // People know an app by its site, not by the address of its metadata file.
+    let app = reqwest::Url::parse(&session.client_id)
+        .map_or_else(|_| session.client_id.clone(), |url| destination(&url));
+    let next = destination(&callback(&session, ("code", ""))?);
+    Ok(approval_page(
+        StatusCode::OK,
+        "Allow access to your account",
+        true,
+        &format!(
+            r#"<h1>Allow this app to use your account?</h1>
+        <p><strong>{client}</strong> wants to use your Bluesky-compatible account. It will be able to post, change and delete things as you.</p>
+        <p>If someone sent you this link, or you did not just try to sign in to this app, choose Deny.</p>
+        <p>Continue as <strong>{identity}</strong>. You will go back to <strong>{destination}</strong>.</p>
+        <p><a href="{login}">Use a different account</a></p>
+        <form action="{AUTHORIZE_PATH}" method="post">
+            <input type="hidden" name="request_uri" value="{request_uri}">
+            <input type="hidden" name="account" value="{account}">
+            <button name="decision" value="approve">Allow</button>
+            <button class="secondary" name="decision" value="deny">Deny</button>
+        </form>"#,
+            client = escape_html(&app),
+            identity = escape_html(email.as_deref().unwrap_or(&user_did)),
+            destination = escape_html(&next),
+            login = escape_attr(&login),
+            request_uri = escape_attr(&session.request_uri),
+            account = escape_attr(&user_pubkey),
+        ),
+    ))
+}
+
+async fn approvable_identity(
+    pool: &PgPool,
+    tenant_id: i64,
+    user_pubkey: &str,
+) -> Result<String, AuthError> {
+    ready_atproto_identity(pool, tenant_id, user_pubkey)
         .await?
         .ok_or_else(|| {
             AuthError::Forbidden(
                 "ATProto account link must be ready before approving external app login"
                     .to_string(),
             )
-        })?;
+        })
+}
 
-    repo.approve_request(&request.request_uri, &user_pubkey, &user_did)
-        .await?
-        .ok_or_else(|| AuthError::BadRequest("Unknown or revoked request_uri".to_string()))?;
+/// The session cookie is sent from sibling sites too, so check that the answer
+/// came from a page this service served: at its configured address, or at the
+/// host this request was sent to, since a tenant can have its own. A browser form
+/// never sends an `Authorization` header.
+fn sent_from_own_page(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::AUTHORIZATION) {
+        return false;
+    }
+    let value = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let Some(origin) = value(header::ORIGIN) else {
+        return false;
+    };
+    origin == app_origin()
+        || origin == authorization_server_origin()
+        || value(header::HOST).is_some_and(|host| origin == format!("https://{host}"))
+}
 
+/// Take the answer from the page [`authorize`] shows.
+pub async fn authorize_decision(
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Form(form): Form<AuthorizeDecision>,
+) -> Result<Response, AuthError> {
+    if !sent_from_own_page(&headers) {
+        return Err(AuthError::Forbidden(
+            "Open the approval page again to answer this request".to_string(),
+        ));
+    }
+
+    let repo = AtprotoOAuthSessionRepository::new(pool.clone());
+    let session = open_request(&repo, &form.request_uri).await?;
+    let user_pubkey =
+        match extract_user_for_authorization_management(&headers, session.tenant_id).await {
+            Ok(user_pubkey) => user_pubkey,
+            Err(AuthError::MissingToken | AuthError::InvalidToken) => {
+                return Ok(Redirect::to(&login_link(&form.request_uri)).into_response());
+            }
+            Err(error) => return Err(error),
+        };
+    if form.account != user_pubkey {
+        return Err(AuthError::Forbidden(
+            "Your signed-in account changed. Open the approval page again".to_string(),
+        ));
+    }
+
+    if form.decision == Decision::Deny {
+        repo.revoke_session(&form.request_uri).await?;
+        let url = callback(&session, ("error", "access_denied"))?;
+        return Ok(Redirect::to(url.as_ref()).into_response());
+    }
+
+    let user_did = approvable_identity(&pool, session.tenant_id, &user_pubkey).await?;
+    let answered =
+        || AuthError::BadRequest("This request has already been answered or expired".to_string());
     let code = generate_secure_token();
+    let url = callback(&session, ("code", &code))?;
+    repo.approve_request(&form.request_uri, &user_pubkey, &user_did)
+        .await?
+        .ok_or_else(answered)?;
     repo.store_authorization_code(
-        &request.request_uri,
+        &form.request_uri,
         &code,
         Utc::now() + Duration::minutes(AUTH_CODE_EXPIRY_MINUTES),
     )
     .await?
-    .ok_or_else(|| AuthError::BadRequest("Unknown or revoked request_uri".to_string()))?;
+    .ok_or_else(answered)?;
 
-    let mut redirect_url = reqwest::Url::parse(&session.redirect_uri)
-        .map_err(|error| AuthError::BadRequest(format!("Invalid redirect_uri: {error}")))?;
-    {
-        let mut pairs = redirect_url.query_pairs_mut();
-        pairs.append_pair("code", &code);
-        if let Some(state) = session.state.as_deref() {
-            pairs.append_pair("state", state);
-        }
-        pairs.append_pair("iss", &authorization_server_origin());
-    }
-
-    Ok(Redirect::to(redirect_url.as_ref()).into_response())
+    Ok(Redirect::to(url.as_ref()).into_response())
 }
 
 pub async fn token(
