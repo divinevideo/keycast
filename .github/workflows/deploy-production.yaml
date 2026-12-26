@@ -1,0 +1,101 @@
+# Automatically deploys Keycast to the production Cloud Run service
+# (`login.divine.video`, project `openvine-co`) after green `Build, Test & Push`
+# runs on `main` while the repository variable `AUTO_DEPLOY_PRODUCTION` is
+# `"true"`.
+#
+# Also supports manual `workflow_dispatch` runs from `main`.
+#
+# Uses the same `bun run deploy` (`cloudbuild.yaml`) pipeline as a terminal
+# deploy: builds in Cloud Build, runs `keycast-migrate` against Cloud SQL,
+# updates the Cloud Run service, and runs the smoke checks.
+#
+# Required GitHub Variables (repo-level):
+#   GCP_WIF_PROVIDER_CLOUDRUN_PROD     Workload Identity Federation provider resource name
+#   GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD  Deployer service account email
+#   AUTO_DEPLOY_PRODUCTION             Set to "true" to enable automatic deploys on main
+
+name: Deploy to Production (Cloud Run)
+
+on:
+  workflow_run:
+    workflows: ["Build, Test & Push"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit SHA or ref on main to deploy (defaults to main)"
+        required: false
+        default: "main"
+        type: string
+
+# Share the concurrency group with cloudrun-deploy.yaml so automatic deploys
+# and manual/Diva releases never overlap. A waiting run queues instead of
+# cancelling an in-progress production deploy.
+concurrency:
+  group: keycast-cloudrun-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy to Cloud Run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        vars.AUTO_DEPLOY_PRODUCTION == 'true'
+      )
+    env:
+      GCP_WIF_PROVIDER_CLOUDRUN_PROD: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}
+      GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD: ${{ vars.GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD }}
+      TRUSTED_DIR: ${{ github.workspace }}/trusted
+      SOURCE_DIR: ${{ github.workspace }}/source
+
+    steps:
+      # Check out `main` with full history: validation rules, pipeline-file
+      # parity checks, and ancestry guards all come from this trusted checkout.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate request and resolve target commit
+        id: resolve
+        run: trusted/scripts/auto-deploy-cloudrun.sh validate
+
+      # Check out the target commit into its own directory so the credentials
+      # file written by google-github-actions/auth lands in $GITHUB_WORKSPACE
+      # outside the Cloud Build upload context.
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ steps.resolve.outputs.target_sha }}
+          path: source
+          persist-credentials: false
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_CLOUDRUN_PROD }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Deploy to Cloud Run
+        env:
+          TARGET_SHA: ${{ steps.resolve.outputs.target_sha }}
+        run: trusted/scripts/auto-deploy-cloudrun.sh deploy
