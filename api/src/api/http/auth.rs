@@ -909,10 +909,9 @@ pub(crate) async fn extract_user_from_token(
 
 /// Extract the user from a UCAN that may manage the account's authorizations.
 ///
-/// An OAuth access token (server-signed, with a `bunker_pubkey` fact) acts for one
-/// authorization and its policy, so it cannot create, list, revoke, or disconnect the
-/// account's authorizations unless that authorization is first-party. User-signed
-/// sessions and server-signed sessions without a `bunker_pubkey` fact are accepted.
+/// An app's access token cannot create, list, revoke, or disconnect the account's
+/// authorizations unless its own authorization is first-party. See
+/// [`crate::ucan_auth::is_third_party_access_token`].
 pub(crate) async fn extract_user_for_authorization_management(
     headers: &HeaderMap,
     tenant_id: i64,
@@ -928,22 +927,12 @@ pub(crate) async fn extract_user_for_authorization_management(
         .or_else(|| extract_ucan_from_cookie(headers).map(|token| format!("Bearer {}", token)))
         .ok_or(AuthError::MissingToken)?;
 
-    let (user_pubkey, redirect_origin, bunker_pubkey, ucan) =
+    let (user_pubkey, redirect_origin, _bunker_pubkey, ucan) =
         crate::ucan_auth::validate_ucan_token(&auth_header, tenant_id)
             .await
             .map_err(|_| AuthError::InvalidToken)?;
 
-    let issuer = crate::ucan_auth::did_to_nostr_pubkey(ucan.issuer())
-        .map_err(|_| AuthError::InvalidToken)?
-        .to_hex();
-    let is_user_signed = issuer == user_pubkey;
-    let is_first_party = ucan
-        .facts()
-        .iter()
-        .find_map(|fact| fact.get("first_party").and_then(|value| value.as_bool()))
-        .unwrap_or(false);
-
-    if bunker_pubkey.is_some() && !is_user_signed && !is_first_party {
+    if crate::ucan_auth::is_third_party_access_token(&ucan) {
         tracing::warn!(
             event = "authorization_management_denied",
             tenant_id = tenant_id,
@@ -957,6 +946,19 @@ pub(crate) async fn extract_user_for_authorization_management(
     }
 
     Ok(user_pubkey)
+}
+
+/// The person signed in to this browser, from the session cookie.
+///
+/// Returns `None` when there is no valid session. An app's access token is not a session,
+/// so it cannot approve another app on the person's behalf.
+pub(crate) async fn browser_session_user(headers: &HeaderMap, tenant_id: i64) -> Option<String> {
+    let token = extract_ucan_from_cookie(headers)?;
+    let (user_pubkey, _, _, ucan) =
+        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
+            .await
+            .ok()?;
+    (!crate::ucan_auth::is_third_party_access_token(&ucan)).then_some(user_pubkey)
 }
 
 /// Extract user public key, redirect_origin, and bunker_pubkey from UCAN token in Authorization header or cookie

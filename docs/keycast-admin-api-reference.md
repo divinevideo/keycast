@@ -13,6 +13,8 @@ Two token types:
 - **Admin Token**: For admin operations (preload-user, claim-tokens). Get via `/api/admin/token`
 - **User Token**: For signing on behalf of a user. Returned by `/api/admin/preload-user`
 
+A signed-in session also works. Access tokens issued to third-party apps get `403 Forbidden`.
+
 ---
 
 ## Admin Endpoints
@@ -24,7 +26,7 @@ Check if the current user is an admin.
 **Request:**
 ```http
 GET /api/admin/status
-Authorization: Bearer <any_valid_token>
+Authorization: Bearer <session_or_admin_token>
 ```
 
 **Response:**

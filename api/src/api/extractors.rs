@@ -6,6 +6,8 @@ use axum::{async_trait, extract::FromRequestParts, http::request::Parts};
 /// Accepts Bearer token or keycast_session cookie
 /// Always validates the tenant_id from the Host header against the token's tenant claim
 /// Enforces DPoP binding when UCAN contains cnf.jkt
+/// Refuses access tokens issued to third-party apps: the endpoints behind it manage teams
+/// and the server, which no app authorization's policy covers
 pub struct UcanAuth {
     pub pubkey: String,
     /// Admin role from server-signed UCAN: "full" or "support"
@@ -33,6 +35,18 @@ fn extract_admin_role(ucan: &ucan::Ucan) -> Option<String> {
         .iter()
         .find_map(|fact| fact.get("admin_role").and_then(|v| v.as_str()))
         .map(String::from)
+}
+
+/// Refuse an access token issued to a third-party app.
+fn refuse_third_party_token(ucan: &ucan::Ucan, path: &str) -> Result<(), AuthError> {
+    if crate::ucan_auth::is_third_party_access_token(ucan) {
+        tracing::warn!("Denied: access token is not first-party (path: {})", path);
+        return Err(AuthError {
+            status: StatusCode::FORBIDDEN,
+            message: "This token cannot be used here. Sign in to continue.".to_string(),
+        });
+    }
+    Ok(())
 }
 
 /// Enforce DPoP binding if the UCAN has a cnf.jkt claim.
@@ -158,6 +172,7 @@ where
 
                     // Enforce DPoP binding if UCAN contains cnf.jkt
                     enforce_dpop_if_bound(parts, &ucan).await?;
+                    refuse_third_party_token(&ucan, path)?;
 
                     let admin_role = extract_admin_role(&ucan);
 
@@ -191,6 +206,7 @@ where
                                     message: msg,
                                 }
                             })?;
+                        refuse_third_party_token(&ucan, path)?;
 
                         let admin_role = extract_admin_role(&ucan);
 
