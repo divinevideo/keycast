@@ -1,20 +1,37 @@
 #!/usr/bin/env bash
 # Fake gcloud for cloudrun-deploy-test.sh. State lives in $FAKE_STATE:
-#   service.json      the service, as `run services describe` prints it
-#   revisions/NAME    one JSON file per revision
-#   registry          lines of "<tag> <digest>"
-#   job-image         the migration job's current image
-#   job-generation    the migration job's generation
-#   executions/NAME   one JSON file per execution started by a job replace
-#   executions.json   what `run jobs executions list` prints
-#   calls.log         one line per invocation
-# Any command that changes the service or the job is unexpected: the script
-# must change them only through the conditional replace that the fake curl
-# implements.
+#   service.json           the service, as `run services describe` prints it
+#   revisions/NAME.json    one file per revision, as `run revisions describe` prints it
+#   builds/ID.json         one file per submitted build, as `builds describe` prints it
+#   registry.json          pushed tags and their digests
+#   ongoing.json           builds `builds list` filters
+#   job.json               what `run jobs describe` prints
+#   executions.json        finished executions from before the test
+#   executions/NAME.json   executions started by a job PUT (see the fake curl)
+#   calls.log              one line per invocation
+#
+# `builds submit` plays the submitted cloudbuild.yaml: see cloudbuild-runner.
+# `beta run deploy` only answers --dry-run, so an unconditional deploy fails.
+#
+# Fake knobs (environment):
+#   FAKE_UPLOAD_ALL                    1: list-files-for-upload also lists ignored files
+#   FAKE_SUBMIT_FAILS                  1: `builds submit` fails with no clear answer
+#   FAKE_ROLLOUT_DURING_REVISION_LIST  1: a competing rollout lands while the
+#                                      revisions are listed for the first time
+#   FAKE_ROLLOUT_DURING_BUILD_LIST     1: ... while the builds are listed
+#   FAKE_ROLLOUT_DURING_JOB_DESCRIBE   1: ... while the migration job is first read
+#   FAKE_ROLLOUT_DURING_DRY_RUN        1: ... right after the dry run renders
+#   FAKE_MOVE_SERVICE_DURING_MIGRATION 1: ... while the migration execution is read
+#   FAKE_DRY_RUN                       no-rv | other-name | other-image | split |
+#                                      drop-tag | retarget-tag
+#   FAKE_EXECUTION_APPEARS             1: an unfinished execution appears once
+#                                      the build starts reading executions
 set -euo pipefail
 
 state=${FAKE_STATE:?}
 printf '%s\n' "$*" >>"$state/calls.log"
+repository=us-central1-docker.pkg.dev/openvine-co/docker/keycast
+fixtures=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 flag() {
 	local name=$1 arg
@@ -28,45 +45,181 @@ flag() {
 	return 1
 }
 
-case "$1 $2 ${3:-}" in
-"auth print-access-token "*)
+# Runs once per test state for the named event.
+once() {
+	[[ ! -e "$state/once-$1" ]] && touch "$state/once-$1"
+}
+
+# deploy_revision NAME IMAGE DIGEST: what a deploy outside this run does.
+deploy_revision() {
+	local count
+	count=$(find "$state/revisions" -name '*.json' | wc -l)
+	jq -n --arg name "$1" --arg image "$2" --arg digest "$3" --arg created "2026-12-0${count}T00:00:00Z" '{
+		metadata: {name: $name, creationTimestamp: $created},
+		spec: {containers: [{image: $image}]},
+		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
+			conditions: [{type: "Ready", status: "True"}]}
+	}' >"$state/revisions/$1.json"
+	jq --arg name "$1" --arg image "$2" '
+		.metadata.generation += 1
+		| .metadata.resourceVersion = "rv-\(.metadata.generation)"
+		| .spec.template.spec.containers[0].image = $image
+		| .status.observedGeneration = .metadata.generation
+		| .status.latestCreatedRevisionName = $name
+		| .status.latestReadyRevisionName = $name
+		| .status.traffic = [{revisionName: $name, percent: 100, latestRevision: true}]
+	' "$state/service.json" >"$state/service.tmp"
+	mv "$state/service.tmp" "$state/service.json"
+}
+
+# A release of the serving commit from another build: it still matches
+# expected_current_tag, so only the service state shows it.
+competing_rollout() {
+	local image commit
+	image=$(jq -r '.spec.template.spec.containers[0].image' "$state/service.json")
+	commit=${image##*:}
+	commit=${commit%%-*}
+	deploy_revision keycast-00009-competing "$repository:$commit-competing-build" "sha256:$(printf '9%.0s' {1..64})"
+}
+
+unexpected() {
+	echo "fake gcloud: unexpected command: $*" >&2
+	exit 64
+}
+
+case "$1 $2" in
+"auth print-access-token")
 	echo "fake-access-token"
 	;;
-"run services describe")
-	cat "$state/service.json"
-	;;
-"run revisions describe")
-	cat "$state/revisions/$4"
-	;;
-"artifacts docker images")
-	reference=$5
-	digest=$(awk -v tag="${reference##*:}" '$1 == tag { print $2 }' "$state/registry")
-	[[ -n "$digest" ]] || exit 1
-	printf '%s\n' "$digest"
-	;;
-"run jobs executions")
-	if [[ "$4" == describe ]]; then
-		cat "$state/executions/$5"
+"meta list-files-for-upload")
+	if [[ "${FAKE_UPLOAD_ALL:-}" == 1 ]]; then
+		find . -path ./.git -prune -o -type f -print | sed 's|^\./||'
 	else
-		cat "$state/executions.json"
+		git ls-files --cached --others --exclude-standard
 	fi
 	;;
-"run jobs describe")
-	generation=$(cat "$state/job-generation")
-	jq -n --arg image "$(cat "$state/job-image")" --argjson generation "$generation" '{
-		metadata: ({name: "keycast-migrate", generation: $generation, resourceVersion: "job-\($generation)"}
-			+ (if env.FAKE_JOB_BREAKGLASS == "1" then {annotations: {"run.googleapis.com/binary-authorization-breakglass": "reason"}} else {} end)),
-		spec: {template: {spec: {template: {spec: {containers: [{image: $image, args: ["--migrate"]}]}}}}},
-		status: {executionCount: 4}
-	}'
-	# An edit that lands between the read and the pin.
-	if [[ "${FAKE_JOB_EDITED_BEFORE_PIN:-}" == 1 && ! -e "$state/job-edited" ]]; then
-		touch "$state/job-edited"
-		echo $((generation + 1)) >"$state/job-generation"
+"builds submit")
+	if [[ "${FAKE_SUBMIT_FAILS:-}" == 1 ]]; then
+		echo "ERROR: (gcloud.builds.submit) connection reset" >&2
+		exit 1
+	fi
+	exec "$fixtures/cloudbuild-runner" "${@:3}"
+	;;
+"builds describe")
+	cat "$state/builds/$3.json"
+	;;
+"builds list")
+	# Like gcloud: --ongoing keeps only QUEUED and WORKING builds, the filter
+	# status:(PENDING QUEUED WORKING) keeps those three, and without --limit
+	# only the first 50 are printed. Any other listing is unexpected.
+	statuses=""
+	if [[ " $* " == *" --ongoing "* ]]; then
+		statuses='["QUEUED","WORKING"]'
+	fi
+	if [[ "$(flag --filter "$@" || true)" == "status:(PENDING QUEUED WORKING)" ]]; then
+		statuses=${statuses:-'["PENDING","QUEUED","WORKING"]'}
+	fi
+	[[ -n "$statuses" ]] || unexpected "$@"
+	# Builds are listed in the global region, where releases submit them.
+	[[ "$(flag --region "$@" || echo global)" == global ]] || unexpected "$@"
+	limit=$(flag --limit "$@" || echo 50)
+	jq --argjson statuses "$statuses" --arg limit "$limit" '[.[] | select(.status as $s | $statuses | index($s))]
+		| if $limit == "unlimited" then . else .[:($limit | tonumber)] end' "$state/ongoing.json"
+	if [[ "${FAKE_ROLLOUT_DURING_BUILD_LIST:-}" == 1 ]] && once build-list; then
+		competing_rollout
+	fi
+	;;
+"artifacts docker")
+	[[ "$3 $4" == "images describe" ]] || unexpected "$@"
+	digest=$(jq -r --arg ref "$5" '.[$ref] // ""' "$state/registry.json")
+	[[ -n "$digest" ]] || {
+		echo "ERROR: image not found" >&2
+		exit 1
+	}
+	jq -n --arg digest "$digest" '{image_summary: {digest: $digest}}'
+	;;
+"run services")
+	[[ "$3" == describe ]] || unexpected "$@"
+	cat "$state/service.json"
+	;;
+"run revisions")
+	case "$3" in
+	describe) cat "$state/revisions/$4.json" ;;
+	list)
+		jq -s . "$state"/revisions/*.json
+		# Another release of the expected commit lands right after this list.
+		if [[ "${FAKE_ROLLOUT_DURING_REVISION_LIST:-}" == 1 ]] && once revision-list; then
+			competing_rollout
+		fi
+		;;
+	*) unexpected "$@" ;;
+	esac
+	;;
+"run jobs")
+	case "$3 ${4:-}" in
+	"describe keycast-migrate")
+		cat "$state/job.json"
+		if [[ "${FAKE_ROLLOUT_DURING_JOB_DESCRIBE:-}" == 1 ]] && once job-describe; then
+			competing_rollout
+		fi
+		;;
+	"execute keycast-migrate")
+		# What older pipelines run: an execution of the job as it is, with a
+		# name Cloud Run picks.
+		[[ " $* " == *" --wait "* ]] || unexpected "$@"
+		name=keycast-migrate-legacy$RANDOM
+		code=0
+		"$fixtures/run-job-container" "$state/job.json" "$name" || code=$?
+		jq -n --arg name "$name" --arg ok "$([[ $code == 0 ]] && echo True || echo False)" \
+			'{metadata: {name: $name}, status: {completionTime: "2026-12-12T00:00:00Z",
+				conditions: [{type: "Completed", status: $ok}]}}' >"$state/executions/$name.json"
+		if ((code != 0)); then
+			echo "ERROR: (gcloud.run.jobs.execute) The execution failed." >&2
+			exit 1
+		fi
+		;;
+	"executions list")
+		[[ "$(flag --job "$@")" == keycast-migrate && "$(flag --limit "$@")" == unlimited ]] || unexpected "$@"
+		if [[ "${FAKE_EXECUTION_APPEARS:-}" == 1 && -e "$state/build-started" ]]; then
+			jq -n '{metadata: {name: "keycast-migrate-other"}, status: {}}' >"$state/executions/keycast-migrate-other.json"
+		fi
+		shopt -s nullglob
+		jq -s '.[0] + .[1:]' "$state/executions.json" "$state"/executions/*.json
+		;;
+	"executions describe")
+		[[ -e "$state/executions/$5.json" ]] || {
+			echo "ERROR: not found" >&2
+			exit 1
+		}
+		cat "$state/executions/$5.json"
+		if [[ "${FAKE_MOVE_SERVICE_DURING_MIGRATION:-}" == 1 ]] && once migration; then
+			competing_rollout
+		fi
+		;;
+	*) unexpected "$@" ;;
+	esac
+	;;
+"beta run")
+	[[ "$3 ${4:-}" == "deploy keycast" && " $* " == *" --dry-run "* ]] || unexpected "$@"
+	printf '%s\n' "${@:5}" >"$state/dry-run-args"
+	image=$(flag --image "$@")
+	# Like the server's dry run: the service as it would be, with the read
+	# resource version, its traffic as requested now, and its status.
+	jq --arg image "$image" --arg mode "${FAKE_DRY_RUN:-}" '
+		.spec.template.spec.containers[0].image = $image
+		| .spec.template.metadata.annotations["client.knative.dev/user-image"] = $image
+		| if $mode == "no-rv" then del(.metadata.resourceVersion)
+			elif $mode == "other-name" then .metadata.name = "other"
+			elif $mode == "other-image" then .spec.template.spec.containers[0].image = "elsewhere.example/keycast:x"
+			elif $mode == "drop-tag" then .spec.traffic |= map(select(.tag | not))
+			elif $mode == "retarget-tag" then .spec.traffic |= map(if .tag then .revisionName = "keycast-00002-rev" else . end)
+			elif $mode == "split" then .spec.traffic = [{percent: 90, latestRevision: true}, {percent: 10, revisionName: "x"}]
+			else . end' "$state/service.json"
+	if [[ "${FAKE_ROLLOUT_DURING_DRY_RUN:-}" == 1 ]] && once dry-run; then
+		competing_rollout
 	fi
 	;;
 *)
-	echo "fake gcloud: unexpected command: $*" >&2
-	exit 64
+	unexpected "$@"
 	;;
 esac
