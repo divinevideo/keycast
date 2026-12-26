@@ -1032,19 +1032,15 @@ fn get_server_keys() -> Result<Keys, AuthError> {
 
 /// Build the expected URL from request parts for NIP-98 validation
 fn build_expected_url(headers: &HeaderMap, path: &str) -> Result<String, AuthError> {
-    // Try to get host from headers (multiple options for proxy compatibility)
-    // Cloud Run uses x-forwarded-host, nginx uses host, HTTP/2 uses :authority
-    let host_from_headers = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .or_else(|| headers.get(":authority"))
-        .and_then(|v| v.to_str().ok());
+    // Use the header that selects the tenant, so both agree on the site.
+    let host_from_headers = headers.get("host").and_then(|v| v.to_str().ok());
 
     // Fall back to APP_URL env var if no host header (common in Cloud Run)
     if let Some(host) = host_from_headers {
         let proto = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
+            .filter(|proto| matches!(*proto, "http" | "https"))
             .unwrap_or_else(|| {
                 if host.contains(":443") || !host.contains(":") {
                     "https"
@@ -1114,6 +1110,24 @@ async fn nostr_auth_login(
             "Pubkey not authorized for admin access".to_string(),
         ));
     };
+
+    // Extension sign-in is for keys people hold themselves. When we keep the key,
+    // the person signs in with their account, which gives them the same role.
+    if PersonalKeysRepository::new(pool.clone())
+        .holds_key(&pubkey_hex)
+        .await?
+    {
+        tracing::warn!(
+            event = "nip98_login_hosted_key_denied",
+            tenant_id,
+            pubkey = %pubkey_hex,
+            "NIP-98 login denied for a key held by this service"
+        );
+        return Err(AuthError::Forbidden(
+            "Sign in with your Divine account. Extension sign-in only works for keys Divine does not hold."
+                .to_string(),
+        ));
+    }
 
     // Get redirect_origin from headers (required for UCAN)
     let redirect_origin = extract_origin_from_headers(headers)?;
