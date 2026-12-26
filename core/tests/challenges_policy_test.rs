@@ -555,3 +555,22 @@ fn unicode17_extend_data_preserves_title_grapheme_boundary() {
         assert_eq!(p.can_sign(&unsigned(def)), expected);
     }
 }
+#[test]
+fn unassigned_unicode17_scalar_after_full_title_exceeds_the_limit() {
+    // U+1ADE is unassigned in Unicode 17, so UAX #29 gives it its own grapheme.
+    // Unicode 18 tables (unicode-segmentation 1.14.0) make it Extend, which would
+    // join it to the last letter and let signers on different tables disagree.
+    let p = policy();
+    for (title, expected) in [
+        ("a".repeat(120), true),
+        (format!("{}\u{1ade}", "a".repeat(120)), false),
+    ] {
+        let mut def = independent_definition();
+        for tag in def["tags"].as_array_mut().unwrap() {
+            if tag[0] == "title" {
+                tag[1] = json!(title);
+            }
+        }
+        assert_eq!(p.can_sign(&unsigned(def)), expected);
+    }
+}

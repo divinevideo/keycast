@@ -149,8 +149,9 @@ compatibility set is distinct from the Rust IDNA data dependency below.
 
 The current resolved artifact is `Cargo.lock`: unicode-segmentation 1.13.2 exposes Unicode
 17.0.0 grapheme tables; url 2.5.8 uses idna 1.1.0, idna_adapter 1.2.1, and ICU4X normalizer,
-properties and data crates 2.2.0. Build and validate with `--locked`. Manifest caret ranges do
-not permanently pin these transitive runtime/data versions. The small in-tree Unicode 17
+properties and data crates 2.2.0. Build and validate with `--locked`. `core/Cargo.toml` pins
+unicode-segmentation, url and idna exactly; idna_adapter and the ICU4X crates are held only by
+the lockfile, because manifest caret ranges do not pin transitive versions. The small in-tree Unicode 17
 Extend/title-limit sentinel checks the actual permission boundary; it is not a complete
 Unicode segmentation audit or proof of parity with every client's grapheme library.
 
