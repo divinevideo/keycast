@@ -491,7 +491,7 @@ if grep -Eq -- "--(no-)?allow-unauthenticated" "$state/dry-run-args"; then
 	fail "the deploy flags still change IAM"
 fi
 reject_call "run jobs execute"
-[[ $(wc -l <"$state/curl-auth.log") == 3 ]] || fail "expected three authorized writes: guard, launch, service"
+[[ $(wc -l <"$state/curl-auth.log") -eq 3 ]] || fail "expected three authorized writes: guard, launch, service"
 grep -Fxq "https://keycast.example.test/health" "$state/curl.log" || fail "/health was not checked"
 grep -Fxq "https://keycast.example.test/healthz/ready" "$state/curl.log" || fail "/healthz/ready was not checked"
 grep -Fq "keycast-put-8" "$state/summary" || fail "summary does not name the new revision"
@@ -841,6 +841,8 @@ jq '.status.traffic = [{revisionName: "keycast-00002-rev", percent: 100}]
 cp "$state/service.json" "$state/service-before.json"
 run release "$(forward "$c2" "$c1")"
 expect_failure "Traffic is pinned to a named revision"
+expect_failure "Create and verify a known-good latest revision before moving traffic"
+expect_failure "Recovering from a pinned rollback"
 expect_untouched
 
 case_name="release stops while a rollout is in progress"
@@ -1054,6 +1056,8 @@ jq '.status.traffic = [{revisionName: "keycast-00003-rev", percent: 100}]
 cp "$state/service.json" "$state/service-before.json"
 run rollback "$(rollback_request "$c1" "$c2")"
 expect_failure "Traffic is pinned to a named revision"
+expect_failure "Create and verify a known-good latest revision before moving traffic"
+expect_failure "Recovering from a pinned rollback"
 expect_untouched
 
 case_name="rollback to the serving commit changes nothing"
@@ -1483,7 +1487,7 @@ run_guard() {
 }
 
 case_name="guard script runs exactly /app/keycast --migrate and takes no data"
-[[ $(grep -o '/app/keycast' <<<"$guard_script" | wc -l) == 1 ]] || fail "the guard does not run /app/keycast once"
+[[ $(grep -o '/app/keycast' <<<"$guard_script" | wc -l) -eq 1 ]] || fail "the guard does not run /app/keycast once"
 [[ "$guard_script" == *'exec /app/keycast --migrate' ]] || fail "the guard does not end by exec'ing keycast --migrate"
 [[ "$guard_script" != *keycast-migrate-[0-9a-f]* ]] || fail "the guard script embeds an execution name"
 

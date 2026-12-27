@@ -286,7 +286,7 @@ read_service() {
 	# new revision would get no traffic. Routing back to the latest revision
 	# is left to a person: see docs/DEPLOYMENT.md.
 	if [[ $(jq -r '.[0].latestRevision // false' <<<"$serving") != true ]]; then
-		die "Traffic is pinned to a named revision, as after a manual rollback. Route traffic to the latest revision by hand (docs/DEPLOYMENT.md), then run again."
+		die "Traffic is pinned to a named revision, as after a manual rollback. Create and verify a known-good latest revision before moving traffic. Follow the Recovering from a pinned rollback section in docs/DEPLOYMENT.md. Nothing was changed."
 	fi
 
 	# Every other route must be a zero-percent tag on a named revision, which
