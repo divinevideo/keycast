@@ -38,6 +38,39 @@ pub const CLAIM_CONFIRMATION_EXPIRY_HOURS: i64 = 24;
 /// out, and a slow drip of unwanted mail is still the harm.
 pub const CLAIM_CONFIRMATION_SEND_LIMIT: i32 = 10;
 
+/// Maximum length for optional `source` and `batch_id` attribution tags on claim tokens.
+pub const CLAIM_ATTRIBUTION_MAX_LEN: usize = 128;
+
+/// Optional attribution metadata recorded when issuing a claim token.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimTokenMetadata<'a> {
+    pub source: Option<&'a str>,
+    pub batch_id: Option<&'a str>,
+}
+
+/// Normalize and validate an optional attribution tag (`source` or `batch_id`).
+///
+/// Whitespace-only strings collapse to `None`. Non-empty tags must be at most
+/// `CLAIM_ATTRIBUTION_MAX_LEN` characters and contain no ASCII control characters.
+pub fn normalize_claim_attribution_tag(
+    value: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > CLAIM_ATTRIBUTION_MAX_LEN {
+        return Err("attribution tag must be at most 128 characters");
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("attribution tag must not contain control characters");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
 /// Account claim token for preloaded users to claim their accounts
 #[derive(Debug, FromRow)]
 pub struct ClaimToken {
@@ -55,6 +88,8 @@ pub struct ClaimToken {
     pub invalidated_at: Option<DateTime<Utc>>,
     pub invalidated_by: Option<String>,
     pub invalidation_reason: Option<String>,
+    pub source: Option<String>,
+    pub batch_id: Option<String>,
 }
 
 /// Discriminated state of a claim token, derived from its row + peers.
@@ -74,8 +109,8 @@ pub enum ClaimTokenState {
     /// Token is past `expires_at`, was not admin-invalidated, and a newer
     /// valid token exists for the same user.
     Replaced {
-        current: ClaimToken,
-        newer: ClaimToken,
+        current: Box<ClaimToken>,
+        newer: Box<ClaimToken>,
     },
     /// Token is past `expires_at`, was not admin-invalidated, and no newer
     /// valid token exists.
@@ -129,5 +164,23 @@ mod tests {
         let token = generate_claim_token();
         let decoded = URL_SAFE_NO_PAD.decode(&token).expect("should decode");
         assert_eq!(decoded.len(), 32);
+    }
+
+    #[test]
+    fn test_normalize_claim_attribution_tag() {
+        assert_eq!(normalize_claim_attribution_tag(None), Ok(None));
+        assert_eq!(normalize_claim_attribution_tag(Some("   ")), Ok(None));
+        assert_eq!(
+            normalize_claim_attribution_tag(Some("  og_vine_reclaim  ")),
+            Ok(Some("og_vine_reclaim".to_string()))
+        );
+        let max_len = "a".repeat(CLAIM_ATTRIBUTION_MAX_LEN);
+        assert_eq!(
+            normalize_claim_attribution_tag(Some(&max_len)),
+            Ok(Some(max_len))
+        );
+        let too_long = "a".repeat(CLAIM_ATTRIBUTION_MAX_LEN + 1);
+        assert!(normalize_claim_attribution_tag(Some(&too_long)).is_err());
+        assert!(normalize_claim_attribution_tag(Some("batch\n1")).is_err());
     }
 }

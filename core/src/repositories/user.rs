@@ -2947,9 +2947,10 @@ impl UserRepository {
         // replay of the same link fails the `confirmation_token = $1` match
         // on its own. This conjunct only matters for some future path that
         // marks a token used without also nulling `confirmation_token`.
-        let consumed: Option<(String, String, String)> = sqlx::query_as(
+        let consumed: Option<(String, String, String, String)> = sqlx::query_as(
             "WITH locked AS (
-                 SELECT id, user_pubkey, pending_email, pending_password_hash
+                 SELECT id, user_pubkey, pending_email, pending_password_hash,
+                        pending_email_marketing_consent
                  FROM account_claim_tokens
                  WHERE confirmation_token = $1
                    AND tenant_id = $2
@@ -2965,31 +2966,66 @@ impl UserRepository {
                  pending_email = NULL,
                  pending_password_hash = NULL,
                  confirmation_expires_at = NULL,
-                 confirmation_sent_at = NULL
+                 confirmation_sent_at = NULL,
+                 pending_email_marketing_consent = 'never_asked'
              FROM locked
              WHERE t.id = locked.id
-             RETURNING locked.user_pubkey, locked.pending_email, locked.pending_password_hash",
+             RETURNING locked.user_pubkey, locked.pending_email, locked.pending_password_hash,
+                       locked.pending_email_marketing_consent",
         )
         .bind(confirmation_token)
         .bind(tenant_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((user_pubkey, pending_email, pending_password_hash)) = consumed else {
+        let Some((user_pubkey, pending_email, pending_password_hash, pending_consent_raw)) =
+            consumed
+        else {
             tx.rollback().await?;
             return Ok(ClaimConsumeOutcome::TokenNotConsumable);
         };
 
+        let consent = super::email_marketing::EmailMarketingConsent::from_db(&pending_consent_raw)
+            .map_err(RepositoryError::Integrity)?;
+        let now = Utc::now();
+        let consent_state = consent.as_str();
+        let consent_at = match consent {
+            super::email_marketing::EmailMarketingConsent::NeverAsked => None,
+            _ => Some(now),
+        };
+        let consent_source = match consent {
+            super::email_marketing::EmailMarketingConsent::NeverAsked => None,
+            _ => Some("account_claim"),
+        };
+
         let result = sqlx::query(
             "UPDATE users
-             SET email = $1, password_hash = $2, email_verified = true, updated_at = $3
+             SET email = $1,
+                 password_hash = $2,
+                 email_verified = true,
+                 updated_at = $3,
+                 email_marketing_consent = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $6
+                     ELSE email_marketing_consent
+                 END,
+                 email_marketing_consent_at = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $7
+                     ELSE email_marketing_consent_at
+                 END,
+                 email_marketing_consent_source = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $8
+                     ELSE email_marketing_consent_source
+                 END
              WHERE pubkey = $4 AND tenant_id = $5 AND email IS NULL",
         )
         .bind(&pending_email)
         .bind(&pending_password_hash)
-        .bind(Utc::now())
+        .bind(now)
         .bind(&user_pubkey)
         .bind(tenant_id)
+        .bind(consent_state)
+        .bind(consent_at)
+        .bind(consent_source)
         .execute(&mut *tx)
         .await;
 

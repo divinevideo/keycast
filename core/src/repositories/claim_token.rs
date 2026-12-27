@@ -1,16 +1,17 @@
 use chrono::{DateTime, Duration, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 
+use crate::repositories::email_marketing::EmailMarketingConsent;
 use crate::repositories::RepositoryError;
 use crate::types::claim_token::{
-    ClaimToken, ClaimTokenState, ClaimTokenStats, CLAIM_CONFIRMATION_SEND_LIMIT,
-    CLAIM_TOKEN_EXPIRY_DAYS,
+    ClaimToken, ClaimTokenMetadata, ClaimTokenState, ClaimTokenStats,
+    CLAIM_CONFIRMATION_SEND_LIMIT, CLAIM_TOKEN_EXPIRY_DAYS,
 };
 
 macro_rules! claim_token_columns {
     () => {
         "id, token, user_pubkey, expires_at, used_at, created_at, created_by_pubkey, \
-         tenant_id, invalidated_at, invalidated_by, invalidation_reason"
+         tenant_id, invalidated_at, invalidated_by, invalidation_reason, source, batch_id"
     };
 }
 
@@ -66,9 +67,35 @@ impl ClaimTokenRepository {
         created_by_pubkey: Option<&str>,
         tenant_id: i64,
     ) -> Result<ClaimToken, RepositoryError> {
+        self.create_with_metadata(
+            token,
+            user_pubkey,
+            created_by_pubkey,
+            tenant_id,
+            ClaimTokenMetadata::default(),
+        )
+        .await
+    }
+
+    /// Create a new claim token with optional source/batch attribution metadata.
+    pub async fn create_with_metadata(
+        &self,
+        token: &str,
+        user_pubkey: &str,
+        created_by_pubkey: Option<&str>,
+        tenant_id: i64,
+        metadata: ClaimTokenMetadata<'_>,
+    ) -> Result<ClaimToken, RepositoryError> {
         let mut tx = self.pool.begin().await?;
-        let claim_token =
-            Self::create_in_tx(&mut tx, token, user_pubkey, created_by_pubkey, tenant_id).await?;
+        let claim_token = Self::create_in_tx_with_metadata(
+            &mut tx,
+            token,
+            user_pubkey,
+            created_by_pubkey,
+            tenant_id,
+            metadata,
+        )
+        .await?;
         tx.commit().await?;
         Ok(claim_token)
     }
@@ -200,12 +227,31 @@ impl ClaimTokenRepository {
         created_by_pubkey: Option<&str>,
         tenant_id: i64,
     ) -> Result<ClaimToken, RepositoryError> {
+        Self::create_in_tx_with_metadata(
+            tx,
+            token,
+            user_pubkey,
+            created_by_pubkey,
+            tenant_id,
+            ClaimTokenMetadata::default(),
+        )
+        .await
+    }
+
+    pub async fn create_in_tx_with_metadata(
+        tx: &mut Transaction<'_, Postgres>,
+        token: &str,
+        user_pubkey: &str,
+        created_by_pubkey: Option<&str>,
+        tenant_id: i64,
+        metadata: ClaimTokenMetadata<'_>,
+    ) -> Result<ClaimToken, RepositoryError> {
         let now = Utc::now();
         let expires_at = now + Duration::days(CLAIM_TOKEN_EXPIRY_DAYS);
         let claim_token = sqlx::query_as::<_, ClaimToken>(concat!(
             "INSERT INTO account_claim_tokens
-             (token, user_pubkey, expires_at, created_at, created_by_pubkey, tenant_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+             (token, user_pubkey, expires_at, created_at, created_by_pubkey, tenant_id, source, batch_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING ",
             claim_token_columns!()
         ))
@@ -215,6 +261,8 @@ impl ClaimTokenRepository {
         .bind(now)
         .bind(created_by_pubkey)
         .bind(tenant_id)
+        .bind(metadata.source)
+        .bind(metadata.batch_id)
         .fetch_one(&mut **tx)
         .await?;
         Self::audit_creation_in_tx(tx, &claim_token, 0).await?;
@@ -227,6 +275,18 @@ impl ClaimTokenRepository {
         invalidated_prior: u64,
     ) -> Result<(), RepositoryError> {
         if let Some(actor) = &token.created_by_pubkey {
+            let mut metadata = serde_json::json!({
+                "expires_at": token.expires_at,
+                "invalidated_prior": invalidated_prior,
+            });
+            if let Some(obj) = metadata.as_object_mut() {
+                if let Some(source) = &token.source {
+                    obj.insert("source".to_string(), serde_json::json!(source));
+                }
+                if let Some(batch_id) = &token.batch_id {
+                    obj.insert("batch_id".to_string(), serde_json::json!(batch_id));
+                }
+            }
             super::AdminAuditEventRepository::record_in_transaction(
                 tx,
                 super::AdminAuditEventRecord {
@@ -236,10 +296,7 @@ impl ClaimTokenRepository {
                     target_resource_type: "user".to_string(),
                     target_resource_id: Some(token.user_pubkey.clone()),
                     target_client_id: None,
-                    metadata_json: serde_json::json!({
-                        "expires_at": token.expires_at,
-                        "invalidated_prior": invalidated_prior,
-                    }),
+                    metadata_json: metadata,
                 },
             )
             .await?;
@@ -314,6 +371,17 @@ impl ClaimTokenRepository {
 
     /// Get aggregate statistics for claim tokens in a tenant.
     pub async fn get_stats(&self, tenant_id: i64) -> Result<ClaimTokenStats, RepositoryError> {
+        self.get_stats_filtered(tenant_id, None, None).await
+    }
+
+    /// Get aggregate statistics for claim tokens in a tenant, optionally filtered
+    /// by `source` and/or `batch_id`.
+    pub async fn get_stats_filtered(
+        &self,
+        tenant_id: i64,
+        source: Option<&str>,
+        batch_id: Option<&str>,
+    ) -> Result<ClaimTokenStats, RepositoryError> {
         let row: (i64, i64, i64, i64) = sqlx::query_as(
             "SELECT
                COUNT(*)::bigint AS total_generated,
@@ -321,9 +389,13 @@ impl ClaimTokenRepository {
                COUNT(*) FILTER (WHERE expires_at < NOW() AND used_at IS NULL)::bigint AS total_expired,
                COUNT(*) FILTER (WHERE expires_at >= NOW() AND used_at IS NULL)::bigint AS total_pending
              FROM account_claim_tokens
-             WHERE tenant_id = $1",
+             WHERE tenant_id = $1
+               AND ($2::text IS NULL OR source = $2)
+               AND ($3::text IS NULL OR batch_id = $3)",
         )
         .bind(tenant_id)
+        .bind(source)
+        .bind(batch_id)
         .fetch_one(&self.pool)
         .await?;
 
@@ -368,6 +440,26 @@ impl ClaimTokenRepository {
         created_by_pubkey: Option<&str>,
         tenant_id: i64,
     ) -> Result<(ClaimToken, u64), RepositoryError> {
+        self.create_with_prior_invalidation_and_metadata(
+            token,
+            user_pubkey,
+            created_by_pubkey,
+            tenant_id,
+            ClaimTokenMetadata::default(),
+        )
+        .await
+    }
+
+    /// Create a new claim token with optional attribution metadata and, in the
+    /// same transaction, invalidate any prior valid token for the same user.
+    pub async fn create_with_prior_invalidation_and_metadata(
+        &self,
+        token: &str,
+        user_pubkey: &str,
+        created_by_pubkey: Option<&str>,
+        tenant_id: i64,
+        metadata: ClaimTokenMetadata<'_>,
+    ) -> Result<(ClaimToken, u64), RepositoryError> {
         let now = Utc::now();
         let expires_at = now + Duration::days(CLAIM_TOKEN_EXPIRY_DAYS);
 
@@ -394,8 +486,8 @@ impl ClaimTokenRepository {
 
         let new_token = sqlx::query_as::<_, ClaimToken>(concat!(
             "INSERT INTO account_claim_tokens
-             (token, user_pubkey, expires_at, created_at, created_by_pubkey, tenant_id)
-             VALUES ($1, $2, $3, $4, $5, $6)
+             (token, user_pubkey, expires_at, created_at, created_by_pubkey, tenant_id, source, batch_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
              RETURNING ",
             claim_token_columns!()
         ))
@@ -405,6 +497,8 @@ impl ClaimTokenRepository {
         .bind(now)
         .bind(created_by_pubkey)
         .bind(tenant_id)
+        .bind(metadata.source)
+        .bind(metadata.batch_id)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -469,6 +563,32 @@ impl ClaimTokenRepository {
         confirmation_token: &str,
         confirmation_expires_at: DateTime<Utc>,
     ) -> Result<StagePendingOutcome, RepositoryError> {
+        self.stage_pending_claim_with_consent(
+            token,
+            tenant_id,
+            pending_email,
+            pending_password_hash,
+            confirmation_token,
+            confirmation_expires_at,
+            EmailMarketingConsent::NeverAsked,
+        )
+        .await
+    }
+
+    /// Stage pending email/password/confirmation-token and email-marketing
+    /// consent choice on a claim token, guarded by the same validity predicate
+    /// as `find_valid`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stage_pending_claim_with_consent(
+        &self,
+        token: &str,
+        tenant_id: i64,
+        pending_email: &str,
+        pending_password_hash: &str,
+        confirmation_token: &str,
+        confirmation_expires_at: DateTime<Utc>,
+        pending_email_marketing_consent: EmailMarketingConsent,
+    ) -> Result<StagePendingOutcome, RepositoryError> {
         // Guarded write: only stage when the token is still valid. Re-checks
         // validity under the row lock so an invalidation cannot be overwritten.
         //
@@ -483,19 +603,21 @@ impl ClaimTokenRepository {
                  pending_password_hash = $2,
                  confirmation_token = $3,
                  confirmation_expires_at = $4,
+                 pending_email_marketing_consent = $5,
                  confirmation_sent_at = NOW(),
                  confirmation_send_count = confirmation_send_count + 1
-             WHERE token = $5
-               AND tenant_id = $6
+             WHERE token = $6
+               AND tenant_id = $7
                AND used_at IS NULL
                AND invalidated_at IS NULL
                AND expires_at > NOW()
-               AND confirmation_send_count < $7",
+               AND confirmation_send_count < $8",
         )
         .bind(pending_email)
         .bind(pending_password_hash)
         .bind(confirmation_token)
         .bind(confirmation_expires_at)
+        .bind(pending_email_marketing_consent.as_str())
         .bind(token)
         .bind(tenant_id)
         .bind(CLAIM_CONFIRMATION_SEND_LIMIT)
@@ -740,8 +862,8 @@ impl ClaimTokenRepository {
 
         Ok(match newer {
             Some(n) => ClaimTokenState::Replaced {
-                current: ct,
-                newer: n,
+                current: Box::new(ct),
+                newer: Box::new(n),
             },
             None => ClaimTokenState::Expired(ct),
         })
