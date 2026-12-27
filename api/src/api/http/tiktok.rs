@@ -1,6 +1,7 @@
 // ABOUTME: Optional TikTok Login Kit for existing Keycast accounts with a recovery address.
 // ABOUTME: Browser-only authorization codes. No publishing tokens, badge grants or email matching.
 use super::{
+    approval_page::approval_page,
     auth::browser_session_user,
     html_safety::escape_html,
     oauth::{extract_origin, AuthorizeRequest},
@@ -11,7 +12,7 @@ use crate::{api::tenant::TenantExtractor, social_identity::sha256_hex, PrefixedR
 use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     Form, Json,
 };
 use keycast_core::{bcrypt_admission::BcryptWorkload, repositories::UserRepository};
@@ -96,11 +97,16 @@ fn config(tenant: &TenantExtractor) -> Result<Config> {
     Config::load(&tenant.0.domain).ok_or((StatusCode::NOT_FOUND, "TikTok sign-in is unavailable."))
 }
 
-fn page(title: &str, content: &str) -> Response {
-    ([(header::CACHE_CONTROL,"no-store"), (header::REFERRER_POLICY,"no-referrer"),
-      (header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'; form-action 'self' https://www.tiktok.com")],
-      Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · Divine</title>
-<style>body{{font:1rem/1.5 system-ui;margin:12vh auto;padding:1.5rem;max-width:28rem;color:#102820;overflow-wrap:anywhere}}button{{background:#153f31;color:white;border:0;border-radius:2rem;padding:.85rem 1.4rem;font:inherit;cursor:pointer}}a{{color:#17513b}}</style><main><strong>Divine</strong><h1>{title}</h1>{content}</main></html>"#))).into_response()
+fn page(title: &str, form_leaves: bool, content: &str) -> Response {
+    approval_page(
+        StatusCode::OK,
+        title,
+        form_leaves,
+        &format!(
+            "<strong>Divine</strong><h1>{}</h1>{content}",
+            escape_html(title)
+        ),
+    )
 }
 
 async fn owner(auth: &AuthState, headers: &HeaderMap, tenant: i64) -> Result<String> {
@@ -139,6 +145,7 @@ pub async fn manage(
     };
     Ok(page(
         "Sign in with TikTok",
+        !linked,
         &format!(
             r#"<p>Divine account <code>{user}</code></p><p>This only changes how you sign in. Your public profile and sharing permissions stay the same.</p>
 <form method="post" action="{ROOT}/start"><input type="hidden" name="account" value="{user}"><label>Confirm your Divine password <input type="password" required autocomplete="current-password" name="password"></label><p></p><button name="action" value="{action}">{label}</button></form>"#
@@ -378,6 +385,7 @@ pub async fn callback(
     if cb.error.is_some() {
         return Ok(page(
             "Sign-in cancelled",
+            false,
             "You can close this window and return to Divine.",
         ));
     }
@@ -399,6 +407,7 @@ pub async fn callback(
             .await?;
             Ok(page(
                 "Allow TikTok sign-in?",
+                false,
                 &format!(
                     r#"<p>Anyone who controls <strong>{}</strong> on TikTok will be able to sign in to Divine account <code>{user}</code>.</p>
 <p>This will keep your profile and sharing settings unchanged.</p>
@@ -420,8 +429,9 @@ pub async fn callback(
             let Some(user) = user else {
                 return Ok(page(
                     "Sign in to Divine first",
+                    false,
                     &format!(
-                        r#"<p>To use TikTok next time, add it in Connected accounts after signing in.</p><a href="/api/oauth/authorize{}">Return to Divine sign-in</a>"#,
+                        r#"<p>After you sign in, add TikTok in Account &amp; Security.</p><a href="/api/oauth/authorize{}">Return to Divine sign-in</a>"#,
                         escape_html(&query)
                     ),
                 ));
@@ -512,6 +522,19 @@ mod tests {
         );
         assert!(!url.as_str().contains("private"));
     }
+    #[test]
+    fn forms_preserve_the_post_origin_without_sending_the_callback_query() {
+        for form_leaves in [true, false] {
+            let response = page("Sign in with TikTok", form_leaves, "");
+            // Browsers send Origin: null on a form POST under no-referrer.
+            assert_eq!(response.headers()[header::REFERRER_POLICY], "strict-origin");
+            let policy = response.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap();
+            assert_eq!(policy.contains("form-action 'self'"), !form_leaves);
+        }
+    }
+
     #[test]
     fn requires_same_origin_and_browser_binding() {
         let mut headers = HeaderMap::new();

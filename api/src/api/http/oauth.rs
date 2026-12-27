@@ -2167,8 +2167,8 @@ pub async fn authorize_get(
                 <p class="verification_subtext">Click the link in the email to verify your account and complete sign up. After verification, you'll be redirected back to the app.</p>
             </div>
 {social_section}
-{tiktok_section}
             <div id="login_view" class="form_view">
+{tiktok_section}
                 <form onsubmit="handleLogin(event)">
                     <div class="form_group">
                         <label for="login_email">Email</label>
@@ -2546,7 +2546,7 @@ pub async fn authorize_get(
                 ""
             },
             tiktok_section = if !has_byok_pubkey && super::tiktok::available(&tenant.0.domain) {
-                r#"<form method="post" action="/api/oauth/tiktok/start" onsubmit="const q = new URLSearchParams(window.location.search); q.delete('prompt'); q.delete('default_register'); this.elements.query.value = '?' + q.toString()">
+                r#"<form method="post" action="/api/oauth/tiktok/start" class="social_signin" onsubmit="const q = new URLSearchParams(window.location.search); if (q.get('prompt') === 'login') q.delete('prompt'); q.delete('default_register'); this.elements.query.value = '?' + q.toString()">
                 <input type="hidden" name="query"><button type="submit" class="btn_social" name="action" value="login">Continue with TikTok</button></form>"#
             } else {
                 ""
