@@ -29,13 +29,6 @@ on:
         default: "main"
         type: string
 
-# Share the concurrency group with cloudrun-deploy.yaml so automatic deploys
-# and manual/Diva releases never overlap. A waiting run queues instead of
-# cancelling an in-progress production deploy.
-concurrency:
-  group: keycast-cloudrun-production
-  cancel-in-progress: false
-
 permissions:
   contents: read
   id-token: write
@@ -45,14 +38,23 @@ jobs:
     name: Deploy to Cloud Run
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # Concurrency is job-scoped (not workflow-scoped) so skipped workflow_run
+    # events (failed CI, fork PRs from branch `main`, or pushes while
+    # AUTO_DEPLOY_PRODUCTION is off) never enter the group or evict a queued
+    # production deploy or manual/Diva cloudrun-deploy.yaml run.
+    concurrency:
+      group: keycast-cloudrun-production
+      cancel-in-progress: false
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (
-        github.event_name == 'workflow_run' &&
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository &&
-        vars.AUTO_DEPLOY_PRODUCTION == 'true'
+      github.ref == 'refs/heads/main' && (
+        github.event_name == 'workflow_dispatch' || (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.event == 'push' &&
+          github.event.workflow_run.head_branch == 'main' &&
+          github.event.workflow_run.head_repository.full_name == github.repository &&
+          vars.AUTO_DEPLOY_PRODUCTION == 'true'
+        )
       )
     env:
       GCP_WIF_PROVIDER_CLOUDRUN_PROD: ${{ vars.GCP_WIF_PROVIDER_CLOUDRUN_PROD }}

@@ -21,7 +21,9 @@ readonly IMAGE_REPOSITORY="us-central1-docker.pkg.dev/openvine-co/docker/keycast
 readonly FULL_SHA_RE='^[0-9a-f]{40}$'
 readonly REF_INPUT_RE='^[A-Za-z0-9._/-]{1,128}$'
 readonly NAME_RE='^[a-z][a-z0-9-]{0,62}$'
-readonly BUILD_IMAGE_RE="^${IMAGE_REPOSITORY}:([0-9a-f]{40})-[A-Za-z0-9-]+$"
+# Accepts both Cloud Build `<full-sha>-<build-id>` tags and bare `7..40` hex
+# commit SHA tags deployed by `.github/workflows/cloudrun-deploy.yaml`.
+readonly BUILD_TAG_RE='^([0-9a-f]{7,40})(-[A-Za-z0-9-]+)?$'
 
 readonly REQUIRED_VARIABLES=(
   GCP_WIF_PROVIDER_CLOUDRUN_PROD
@@ -163,7 +165,15 @@ validate() {
 
   target_sha=$(resolve_target_sha "$trusted_dir")
   verify_first_parent_main "$trusted_dir" "$target_sha"
-  verify_pipeline_files_match_main "$trusted_dir" "$target_sha"
+
+  # For manual workflow_dispatch runs, reject pipeline drift eagerly before
+  # authenticating. For workflow_run, defer this check until deploy() after
+  # the already-deployed / stale-commit skip checks so superseded CI runs
+  # skip cleanly instead of failing red when a newer commit changed pipeline
+  # files (such as package.json or cloudbuild.yaml).
+  if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+    verify_pipeline_files_match_main "$trusted_dir" "$target_sha"
+  fi
 
   note "Validated Cloud Run deploy target: ${target_sha}"
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -176,13 +186,15 @@ serving_image=""
 serving_sha=""
 
 inspect_service() {
+  local trusted_dir="$1"
   local service_json generation observed ready_status serving latest_ready latest_created
-  local containers image_without_digest
+  local containers image_without_digest image_tag tag_sha resolved_sha
 
   service_json=$(gcloud run services describe "$SERVICE" \
     --region="$REGION" \
     --project="$PROJECT" \
-    --format=json) || die "Could not describe Cloud Run service ${SERVICE}."
+    --format=json \
+    --quiet) || die "Could not describe Cloud Run service ${SERVICE}."
 
   generation=$(jq -r '.metadata.generation // ""' <<<"$service_json")
   observed=$(jq -r '.status.observedGeneration // ""' <<<"$service_json")
@@ -220,11 +232,10 @@ inspect_service() {
 
   # Cloud Run resolves revision `.spec.containers[0].image` to a digest-only
   # reference, while the service's `.spec.template.spec.containers[0].image`
-  # preserves the `<sha>-<build-id>` (or `<sha>-<build-id>@sha256:<digest>`)
-  # tag that created `latestCreatedRevisionName`. Because we verified above
-  # that the service is Ready, observedGeneration == generation, and 100% of
-  # traffic is on latestCreated == latestReady, this template image is the
-  # live serving image.
+  # preserves the tagged reference that created `latestCreatedRevisionName`.
+  # Because we verified above that the service is Ready,
+  # observedGeneration == generation, and 100% of traffic is on
+  # latestCreated == latestReady, this template image is the live serving image.
   containers=$(jq '.spec.template.spec.containers | length' <<<"$service_json")
   [[ "$containers" == "1" ]] ||
     die "Service ${SERVICE} template has ${containers} containers; expected 1."
@@ -232,10 +243,27 @@ inspect_service() {
   serving_image=$(jq -r '.spec.template.spec.containers[0].image // ""' <<<"$service_json")
   image_without_digest="${serving_image%%@*}"
 
-  if [[ ! "$image_without_digest" =~ $BUILD_IMAGE_RE ]]; then
-    die "Serving revision ${serving_revision} runs an unrecognized image format (${image_without_digest}). Refusing automatic deploy."
+  # Use literal prefix comparison (not regex) so dots in IMAGE_REPOSITORY match
+  # literally, and avoid echoing unknown external image references in public logs.
+  if [[ "$image_without_digest" != "${IMAGE_REPOSITORY}:"* ]]; then
+    die "Serving revision ${serving_revision} runs an image outside the expected Keycast repository or without a commit tag. Refusing automatic deploy."
   fi
-  serving_sha="${BASH_REMATCH[1]}"
+
+  image_tag="${image_without_digest#"${IMAGE_REPOSITORY}:"}"
+  if [[ ! "$image_tag" =~ $BUILD_TAG_RE ]]; then
+    die "Serving revision ${serving_revision} runs an unrecognized image tag format. Refusing automatic deploy."
+  fi
+
+  tag_sha="${BASH_REMATCH[1]}"
+  if [[ "$tag_sha" =~ $FULL_SHA_RE ]]; then
+    serving_sha="$tag_sha"
+  else
+    resolved_sha=$(git -C "$trusted_dir" rev-parse --verify "${tag_sha}^{commit}" 2>/dev/null) ||
+      die "Serving revision ${serving_revision} references a short commit tag that could not be uniquely resolved in main history. Refusing automatic deploy."
+    [[ "$resolved_sha" =~ $FULL_SHA_RE ]] ||
+      die "Resolved serving commit for ${serving_revision} is invalid. Refusing automatic deploy."
+    serving_sha="$resolved_sha"
+  fi
 }
 
 check_no_inflight_releases() {
@@ -246,14 +274,15 @@ check_no_inflight_releases() {
     --region=global \
     --filter='status:(PENDING QUEUED WORKING)' \
     --limit=unlimited \
-    --format=json) || die "Could not list active Cloud Build builds."
+    --format=json \
+    --quiet) || die "Could not list active Cloud Build builds."
 
   active_keycast_builds=$(jq --arg repo "$IMAGE_REPOSITORY" '
     [
       .[]?
       | select(
-          ([.images[]? | select(startswith($repo))] | length > 0)
-          or ([.steps[]?.args[]? | strings | select(contains($repo))] | length > 0)
+          ([.images[]? | strings | select(startswith($repo + ":") or startswith($repo + "@"))] | length > 0)
+          or ([.steps[]?.args[]? | strings | select(contains($repo + ":") or contains($repo + "@"))] | length > 0)
         )
       | .id
     ] | length
@@ -268,9 +297,10 @@ check_no_inflight_releases() {
     --region="$REGION" \
     --project="$PROJECT" \
     --limit=unlimited \
-    --format=json) || die "Could not list ${MIGRATE_JOB} executions."
+    --format=json \
+    --quiet) || die "Could not list ${MIGRATE_JOB} executions."
 
-  active_executions=$(jq '[.[]? | select(.status.completionTime == null)] | length' <<<"$executions_json")
+  active_executions=$(jq '[.[]? | select((.status.completionTime // "") == "")] | length' <<<"$executions_json")
   if [[ "$active_executions" != "0" ]]; then
     die "An execution of ${MIGRATE_JOB} is still in progress (${active_executions} unfinished). Wait for it to finish, then try again."
   fi
@@ -294,13 +324,12 @@ deploy() {
   [[ "$target_sha" =~ $FULL_SHA_RE ]] || die "TARGET_SHA must be a 40-character lowercase hex commit SHA."
 
   verify_first_parent_main "$trusted_dir" "$target_sha"
-  verify_pipeline_files_match_main "$trusted_dir" "$target_sha"
 
   source_head=$(git -C "$source_dir" rev-parse HEAD)
   [[ "$source_head" == "$target_sha" ]] ||
     die "SOURCE_DIR HEAD (${source_head:0:12}) does not match TARGET_SHA (${target_sha:0:12})."
 
-  inspect_service
+  inspect_service "$trusted_dir"
   previous_sha="$serving_sha"
   previous_revision="$serving_revision"
 
@@ -334,6 +363,11 @@ deploy() {
     die "Currently serving commit ${previous_sha:0:12} is not an ancestor of ${target_sha:0:12}. Refusing to downgrade or overwrite production; use manual rollback if intended."
   fi
 
+  # Enforce pipeline parity strictly before touching Cloud Build or running
+  # any code from SOURCE_DIR (deferred here for workflow_run so superseded
+  # commits skip cleanly above when a newer commit changed pipeline files).
+  verify_pipeline_files_match_main "$trusted_dir" "$target_sha"
+
   check_no_inflight_releases
 
   note "Deploying Keycast ${target_sha} to Cloud Run (${PROJECT}/${REGION}/${SERVICE}), replacing ${previous_sha} (${previous_revision})..."
@@ -342,7 +376,7 @@ deploy() {
     bun run deploy
   )
 
-  inspect_service
+  inspect_service "$trusted_dir"
   if [[ "$serving_sha" != "$target_sha" ]]; then
     die "Post-deploy check failed: expected ${SERVICE} to serve ${target_sha}, found ${serving_sha} (${serving_revision})."
   fi
