@@ -67,9 +67,9 @@ pub use team::TeamRepository;
 pub use user::{
     og_diviner_cutoff, AccountDeletionOutcome, AccountStatusRow, AccountStatusWithMinorRow,
     AdminUserDetails, AdminUserLookup, AdminUserMatchKind, ClaimConsumeOutcome, ConditionalWrite,
-    DeleteAccountResult, FinalizeEmailOutcome, FullAdminStatusRow, PendingEmailChange,
-    PendingEmailSide, SetVerifiedMinorOutcome, UserRepository, VerificationTokenData,
-    VerifiedMinorRow,
+    DeleteAccountResult, FinalizeEmailOutcome, FullAdminStatusRow, KeyEgressPolicyRow,
+    PendingEmailChange, PendingEmailSide, SetVerifiedMinorOutcome, UserRepository,
+    VerificationTokenData, VerifiedMinorRow,
 };
 pub use user_identity::{
     CreateSocialAccountOutcome, EmailMatch, LinkSocialIdentityOutcome, LinkedIdentity,

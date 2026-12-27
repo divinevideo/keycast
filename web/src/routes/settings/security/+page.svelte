@@ -332,6 +332,18 @@
 	</div>
 
 	{#if isPasswordVerified}
+		{#if accountStatus?.key_egress_blocked}
+			<div class="section">
+				<div class="section-header">
+					<h2>🔑 Private Key Custody</h2>
+					<p>
+						Private key export and key replacement are disabled for this account to keep recovered
+						accounts protected. You can still manage your password, email, and connected sign-in
+						methods below.
+					</p>
+				</div>
+			</div>
+		{:else}
 		<!-- Export Private Key Section -->
 		<div class="section">
 			<div class="section-header">
@@ -368,6 +380,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 
 		<!-- Change Password Section -->
 		<div class="section">
@@ -438,6 +451,7 @@
 			</div>
 		</div>
 
+		{#if !accountStatus?.key_egress_blocked}
 		<!-- Change Private Key Section -->
 		<div class="section danger-section">
 			<div class="section-header">
@@ -478,6 +492,7 @@
 				</button>
 			</div>
 		</div>
+		{/if}
 	{/if}
 	{/if}
 </div>

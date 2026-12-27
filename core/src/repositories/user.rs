@@ -398,8 +398,8 @@ pub struct AccountStatusRow {
     pub suspended_reason: Option<String>,
 }
 
-/// `AccountStatusRow` plus the approved-minor flag/timestamp for
-/// `get_account_status_with_minor` (backs `GET /user/account`).
+/// `AccountStatusRow` plus the approved-minor flag/timestamp and recovered-Vine
+/// marker for `get_account_status_with_minor` (backs `GET /user/account`).
 #[derive(Debug, FromRow)]
 pub struct AccountStatusWithMinorRow {
     pub email: Option<String>,
@@ -409,6 +409,7 @@ pub struct AccountStatusWithMinorRow {
     pub suspended_reason: Option<String>,
     pub verified_minor: bool,
     pub verified_minor_at: Option<DateTime<Utc>>,
+    pub is_recovered_vine: bool,
 }
 
 /// Verified-minor flag + timestamp for `get_verified_minor`.
@@ -416,6 +417,14 @@ pub struct AccountStatusWithMinorRow {
 pub struct VerifiedMinorRow {
     pub verified_minor: bool,
     pub verified_minor_at: Option<DateTime<Utc>>,
+}
+
+/// Raw-key egress policy flags checked before `POST /user/export-key` and
+/// `POST /user/change-key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+pub struct KeyEgressPolicyRow {
+    pub verified_minor: bool,
+    pub is_recovered_vine: bool,
 }
 
 /// Outcome of [`UserRepository::set_verified_minor`].
@@ -1573,7 +1582,8 @@ impl UserRepository {
     ) -> Result<Option<AccountStatusWithMinorRow>, RepositoryError> {
         sqlx::query_as(
             "SELECT email, email_verified, password_hash IS NOT NULL AS has_password, \
-                    status, suspended_reason, verified_minor, verified_minor_at \
+                    status, suspended_reason, verified_minor, verified_minor_at, \
+                    (vine_id IS NOT NULL) AS is_recovered_vine \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
         .bind(pubkey)
@@ -2530,6 +2540,24 @@ impl UserRepository {
     ) -> Result<Option<VerifiedMinorRow>, RepositoryError> {
         sqlx::query_as(
             "SELECT verified_minor, verified_minor_at FROM users WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Fetch the raw-key egress policy flags for a user (`verified_minor` and
+    /// whether the account is a preloaded/recovered Vine account).
+    pub async fn get_key_egress_policy(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+    ) -> Result<Option<KeyEgressPolicyRow>, RepositoryError> {
+        sqlx::query_as(
+            "SELECT verified_minor, (vine_id IS NOT NULL) AS is_recovered_vine \
+             FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
         .bind(pubkey)
         .bind(tenant_id)
