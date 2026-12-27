@@ -182,8 +182,8 @@ async fn full_admin_resets_claimed_vine_account_revokes_sessions_preserves_key_a
     // Seed active OAuth authorization, device session, linked Google identity, and password reset token.
     sqlx::query(
         "INSERT INTO oauth_authorizations
-            (user_pubkey, redirect_origin, client_id, bunker_public_key, secret_hash, relays, tenant_id, created_at, updated_at)
-         VALUES ($1, 'https://divine.video', 'divine-web', $2, 'secret-hash', '[]', $3, NOW(), NOW())",
+            (user_pubkey, redirect_origin, client_id, bunker_public_key, secret_hash, relays, tenant_id, handle_expires_at, created_at, updated_at)
+         VALUES ($1, 'https://divine.video', 'divine-web', $2, 'secret-hash', '[]', $3, NOW() + INTERVAL '24 hours', NOW(), NOW())",
     )
     .bind(&user_pk)
     .bind(&bunker_pk)
