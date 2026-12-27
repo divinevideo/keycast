@@ -75,6 +75,8 @@ async fn single_and_batch_issuance_audit_only_created_links(pool: PgPool) {
         auth(&actor),
         Json(CreateClaimTokenRequest {
             vine_id: "single-import".into(),
+            source: Some("og_vine_reclaim".into()),
+            batch_id: Some("2026-12-27-single".into()),
         }),
     )
     .await
@@ -83,7 +85,7 @@ async fn single_and_batch_issuance_audit_only_created_links(pool: PgPool) {
     let sender: Arc<dyn EmailSender> = Arc::new(DevEmailSender::new());
     let batch = admin::batch_create_claim_tokens(
         tenant(),
-        State(state),
+        State(state.clone()),
         Extension(sender),
         auth(&actor),
         Json(BatchCreateClaimTokensRequest {
@@ -94,6 +96,8 @@ async fn single_and_batch_issuance_audit_only_created_links(pool: PgPool) {
                 "missing-import".into(),
             ],
             delivery_email: None,
+            source: Some("og_vine_reclaim".into()),
+            batch_id: Some("2026-12-27-batch".into()),
         }),
     )
     .await
@@ -102,6 +106,23 @@ async fn single_and_batch_issuance_audit_only_created_links(pool: PgPool) {
     assert_eq!(batch.tokens.len(), 1);
     assert_eq!(batch.skipped.len(), 2);
     assert!(batch.errors.is_empty());
+
+    let filtered_stats = admin::get_claim_token_stats(
+        tenant(),
+        State(state),
+        auth(&actor),
+        axum::extract::Query(admin::GetClaimTokenStatsQuery {
+            source: Some("og_vine_reclaim".into()),
+            batch_id: Some("2026-12-27-batch".into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(filtered_stats.total_generated, 1);
+    assert_eq!(filtered_stats.total_pending, 1);
+    assert_eq!(filtered_stats.source.as_deref(), Some("og_vine_reclaim"));
+    assert_eq!(filtered_stats.batch_id.as_deref(), Some("2026-12-27-batch"));
     let events = AdminAuditEventRepository::new(pool)
         .list_recent(1, 10)
         .await
@@ -112,6 +133,10 @@ async fn single_and_batch_issuance_audit_only_created_links(pool: PgPool) {
         assert_eq!(event.action, "claim_token_created");
         assert!(event.metadata_json.get("delivery_email").is_none());
         assert!(event.metadata_json.get("token").is_none());
+        assert_eq!(
+            event.metadata_json.get("source").and_then(|v| v.as_str()),
+            Some("og_vine_reclaim")
+        );
     }
     assert!(events
         .iter()

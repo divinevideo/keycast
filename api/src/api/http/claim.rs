@@ -18,7 +18,7 @@ use crate::brand::BRAND_NAME;
 use crate::email_delivery::{EmailAdmissionRequest, EmailDeliveryPurpose, EmailDeliveryService};
 use keycast_core::{
     bcrypt_admission::{BcryptAdmissionError, BcryptWorkload},
-    repositories::{ClaimTokenRepository, UserRepository},
+    repositories::{ClaimTokenRepository, EmailMarketingConsent, UserRepository},
 };
 
 fn password_visibility_toggle_html(field_id: &str) -> String {
@@ -54,6 +54,32 @@ pub struct ClaimForm {
     pub email: String,
     pub password: String,
     pub password_confirmation: String,
+    /// Optional checkbox value (`"true"`, `"on"`, `"1"`) for marketing emails.
+    #[serde(default)]
+    pub marketing_consent: Option<String>,
+    /// Hidden marker submitted by the claim HTML form so an unchecked box
+    /// records `declined` rather than `never_asked`, while legacy callers that
+    /// omit both fields remain `never_asked`.
+    #[serde(default)]
+    pub marketing_consent_presented: Option<String>,
+}
+
+impl ClaimForm {
+    pub fn email_marketing_consent(&self) -> EmailMarketingConsent {
+        if let Some(raw) = self.marketing_consent.as_deref() {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" | "yes" => return EmailMarketingConsent::OptedIn,
+                "false" | "0" | "off" | "no" => return EmailMarketingConsent::Declined,
+                _ => {}
+            }
+        }
+        if let Some(raw) = self.marketing_consent_presented.as_deref() {
+            if matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+                return EmailMarketingConsent::Declined;
+            }
+        }
+        EmailMarketingConsent::NeverAsked
+    }
 }
 
 /// Form data for POST /api/claim/confirm.
@@ -246,6 +272,25 @@ pub async fn claim_get(
             margin-top: -14px;
             margin-bottom: 18px;
         }}
+        .checkbox-label {{
+            display: flex;
+            align-items: flex-start;
+            gap: 10px;
+            margin: 2px 0 18px 0;
+            color: #BEB3A7;
+            font-size: 13px;
+            font-weight: 400;
+            line-height: 1.4;
+            cursor: pointer;
+        }}
+        .checkbox-label input[type="checkbox"] {{
+            width: 16px;
+            height: 16px;
+            margin: 2px 0 0 0;
+            padding: 0;
+            flex-shrink: 0;
+            accent-color: #27C58B;
+        }}
     </style>
 </head>
 <body>
@@ -278,6 +323,12 @@ pub async fn claim_get(
                 <input type="password" id="password_confirmation" name="password_confirmation" required placeholder="••••••••">
                 {password_confirmation_toggle}
             </div>
+
+            <input type="hidden" name="marketing_consent_presented" value="1">
+            <label class="checkbox-label" for="marketing_consent">
+                <input type="checkbox" id="marketing_consent" name="marketing_consent" value="true">
+                <span>Email me occasional product updates and creator news from {brand}. Optional — you can unsubscribe anytime.</span>
+            </label>
 
             <button type="submit">Claim Account</button>
         </form>
@@ -323,6 +374,7 @@ pub async fn claim_get(
         token = escape_html(&params.token),
         password_toggle = password_visibility_toggle_html("password"),
         password_confirmation_toggle = password_visibility_toggle_html("password_confirmation"),
+        brand = BRAND_NAME,
     );
 
     Ok(Html(html).into_response())
@@ -432,13 +484,14 @@ pub async fn claim_post(
 
     use keycast_core::repositories::StagePendingOutcome;
     let stage_outcome = claim_token_repo
-        .stage_pending_claim(
+        .stage_pending_claim_with_consent(
             &form.token,
             tenant_id,
             &form.email,
             &password_hash,
             &confirmation_token,
             confirmation_expires_at,
+            form.email_marketing_consent(),
         )
         .await
         .map_err(|e| ClaimError::Internal(format!("Database error: {}", e)));
@@ -1394,5 +1447,38 @@ mod tests {
 
         assert!(password_toggle.contains("data-password-target=\"password\""));
         assert!(confirmation_toggle.contains("data-password-target=\"password_confirmation\""));
+    }
+
+    #[test]
+    fn claim_form_marketing_consent_tri_state() {
+        let base = |marketing_consent: Option<&str>, presented: Option<&str>| ClaimForm {
+            token: "tok".to_string(),
+            email: "creator@example.com".to_string(),
+            password: "correct horse battery".to_string(),
+            password_confirmation: "correct horse battery".to_string(),
+            marketing_consent: marketing_consent.map(str::to_string),
+            marketing_consent_presented: presented.map(str::to_string),
+        };
+
+        assert_eq!(
+            base(None, None).email_marketing_consent(),
+            EmailMarketingConsent::NeverAsked
+        );
+        assert_eq!(
+            base(None, Some("1")).email_marketing_consent(),
+            EmailMarketingConsent::Declined
+        );
+        assert_eq!(
+            base(Some("false"), Some("1")).email_marketing_consent(),
+            EmailMarketingConsent::Declined
+        );
+        assert_eq!(
+            base(Some("true"), Some("1")).email_marketing_consent(),
+            EmailMarketingConsent::OptedIn
+        );
+        assert_eq!(
+            base(Some("on"), None).email_marketing_consent(),
+            EmailMarketingConsent::OptedIn
+        );
     }
 }

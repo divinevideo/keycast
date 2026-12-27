@@ -204,6 +204,8 @@ async fn all_new_password_paths_share_policy_without_changing_legacy_login() {
                 email: new_email.clone(),
                 password: password.into(),
                 password_confirmation: password.into(),
+                marketing_consent: None,
+                marketing_consent_presented: None,
             }),
         )
         .await
@@ -313,6 +315,8 @@ async fn all_new_password_paths_share_policy_without_changing_legacy_login() {
             email: format!("claim-{}@example.com", Uuid::new_v4()),
             password: new_password.into(),
             password_confirmation: new_password.into(),
+            marketing_consent: None,
+            marketing_consent_presented: None,
         }),
     )
     .await

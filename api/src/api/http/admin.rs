@@ -21,7 +21,9 @@ use keycast_core::repositories::{
     FullAdminStatusRow, OAuthAuthorizationRepository, RegisteredClient, RegisteredClientRepository,
     RepositoryError, SetVerifiedMinorOutcome, SupportAdminRepository, UserRepository,
 };
-use keycast_core::types::claim_token::generate_claim_token;
+use keycast_core::types::claim_token::{
+    generate_claim_token, normalize_claim_attribution_tag, ClaimTokenMetadata,
+};
 use keycast_core::types::user::UserStatus;
 
 /// Admin token expiry in days (30 days for long-lived admin tokens)
@@ -447,6 +449,10 @@ async fn generate_preload_ucan(
 #[derive(Debug, Deserialize)]
 pub struct CreateClaimTokenRequest {
     pub vine_id: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -527,6 +533,11 @@ pub async fn create_claim_token(
         return Err(ApiError::forbidden("Admin access required"));
     }
 
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
     // Find user by vine_id
     let user_repo = UserRepository::new(pool.clone());
     let user_pubkey = user_repo
@@ -548,7 +559,16 @@ pub async fn create_claim_token(
     let token = generate_claim_token();
     let claim_token_repo = ClaimTokenRepository::new(pool.clone());
     let (claim_token, invalidated_prior) = claim_token_repo
-        .create_with_prior_invalidation(&token, &user_pubkey, Some(&auth.pubkey), tenant_id)
+        .create_with_prior_invalidation_and_metadata(
+            &token,
+            &user_pubkey,
+            Some(&auth.pubkey),
+            tenant_id,
+            ClaimTokenMetadata {
+                source: source.as_deref(),
+                batch_id: batch_id.as_deref(),
+            },
+        )
         .await?;
 
     if invalidated_prior > 0 {
@@ -588,6 +608,10 @@ pub struct BatchCreateClaimTokensRequest {
     pub vine_ids: Vec<String>,
     /// If provided, send claim links to this email address for all tokens
     pub delivery_email: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -634,6 +658,11 @@ pub async fn batch_create_claim_tokens(
             return Err(ApiError::bad_request("Invalid delivery_email format"));
         }
     }
+
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
 
     // Dedup vine_ids to prevent creating multiple tokens for the same user
     let mut seen = std::collections::HashSet::new();
@@ -725,7 +754,16 @@ pub async fn batch_create_claim_tokens(
         // Generate and persist claim token
         let token = generate_claim_token();
         let claim_token = match claim_token_repo
-            .create(&token, &user_pubkey, Some(&auth.pubkey), tenant_id)
+            .create_with_metadata(
+                &token,
+                &user_pubkey,
+                Some(&auth.pubkey),
+                tenant_id,
+                ClaimTokenMetadata {
+                    source: source.as_deref(),
+                    batch_id: batch_id.as_deref(),
+                },
+            )
             .await
         {
             Ok(ct) => ct,
@@ -839,18 +877,31 @@ pub async fn invalidate_claim_token(
 // GET /api/admin/claim-tokens/stats - Aggregate claim token statistics
 // ============================================================================
 
+#[derive(Debug, Default, Deserialize)]
+pub struct GetClaimTokenStatsQuery {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ClaimTokenStatsResponse {
     pub total_generated: i64,
     pub total_claimed: i64,
     pub total_expired: i64,
     pub total_pending: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
 }
 
 pub async fn get_claim_token_stats(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<AuthState>,
     auth: UcanAuth,
+    Query(query): Query<GetClaimTokenStatsQuery>,
 ) -> ApiResult<Json<ClaimTokenStatsResponse>> {
     let tenant_id = tenant.0.id;
     let pool = &auth_state.state.db;
@@ -859,14 +910,23 @@ pub async fn get_claim_token_stats(
         return Err(ApiError::forbidden("Admin access required"));
     }
 
+    let source = normalize_claim_attribution_tag(query.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(query.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
     let claim_token_repo = ClaimTokenRepository::new(pool.clone());
-    let stats = claim_token_repo.get_stats(tenant_id).await?;
+    let stats = claim_token_repo
+        .get_stats_filtered(tenant_id, source.as_deref(), batch_id.as_deref())
+        .await?;
 
     Ok(Json(ClaimTokenStatsResponse {
         total_generated: stats.total_generated,
         total_claimed: stats.total_claimed,
         total_expired: stats.total_expired,
         total_pending: stats.total_pending,
+        source,
+        batch_id,
     }))
 }
 
