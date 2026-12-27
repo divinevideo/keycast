@@ -2168,6 +2168,7 @@ pub async fn authorize_get(
             </div>
 {social_section}
             <div id="login_view" class="form_view">
+{tiktok_section}
                 <form onsubmit="handleLogin(event)">
                     <div class="form_group">
                         <label for="login_email">Email</label>
@@ -2539,8 +2540,14 @@ pub async fn authorize_get(
             register_confirmation_toggle =
                 password_visibility_toggle_html("register_password-confirm"),
             register_nsec_toggle = password_visibility_toggle_html("register_nsec"),
-            social_styles = if social.is_some() {
+            social_styles = if social.is_some() || super::tiktok::available(&tenant.0.domain) {
                 social_login_page::STYLES
+            } else {
+                ""
+            },
+            tiktok_section = if !has_byok_pubkey && super::tiktok::available(&tenant.0.domain) {
+                r#"<form method="post" action="/api/oauth/tiktok/start" class="social_signin" onsubmit="const q = new URLSearchParams(window.location.search); if (q.get('prompt') === 'login') q.delete('prompt'); q.delete('default_register'); this.elements.query.value = '?' + q.toString()">
+                <input type="hidden" name="query"><button type="submit" class="btn_social" name="action" value="login">Continue with TikTok</button></form>"#
             } else {
                 ""
             },
