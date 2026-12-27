@@ -37,11 +37,14 @@ jobs:
   deploy:
     name: Deploy to Cloud Run
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     # Concurrency is job-scoped (not workflow-scoped) so skipped workflow_run
     # events (failed CI, fork PRs from branch `main`, or pushes while
     # AUTO_DEPLOY_PRODUCTION is off) never enter the group or evict a queued
     # production deploy or manual/Diva cloudrun-deploy.yaml run.
+    # Because GitHub keeps at most one pending job per group, pause
+    # AUTO_DEPLOY_PRODUCTION before queuing a manual rollback in
+    # cloudrun-deploy.yaml while an automatic deploy is already running.
     concurrency:
       group: keycast-cloudrun-production
       cancel-in-progress: false
@@ -63,11 +66,12 @@ jobs:
       SOURCE_DIR: ${{ github.workspace }}/source
 
     steps:
-      # Check out `main` with full history: validation rules, pipeline-file
-      # parity checks, and ancestry guards all come from this trusted checkout.
+      # Check out live `refs/heads/main` with full history: validation rules,
+      # pipeline-file parity checks, and ancestry guards all come from current
+      # `main` at execution time (not a stale event-creation `github.sha`).
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.sha }}
+          ref: refs/heads/main
           path: trusted
           fetch-depth: 0
           persist-credentials: false

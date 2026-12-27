@@ -40,6 +40,7 @@ git -C "$trusted_repo" config commit.gpgsign false
 printf 'steps: []\n' >"$trusted_repo/cloudbuild.yaml"
 printf '{"scripts":{"deploy":"echo deploy"}}\n' >"$trusted_repo/package.json"
 printf '#!/usr/bin/env bash\nexit 0\n' >"$trusted_repo/scripts/check-cloudbuild-context.sh"
+printf 'target/\n' >"$trusted_repo/.gcloudignore"
 printf 'v1\n' >"$trusted_repo/app.txt"
 git -C "$trusted_repo" add .
 git -C "$trusted_repo" commit -q -m "c1"
@@ -63,6 +64,14 @@ printf 'v4\n' >"$trusted_repo/app.txt"
 git -C "$trusted_repo" add app.txt
 git -C "$trusted_repo" commit -q -m "c4"
 c4="$(git -C "$trusted_repo" rev-parse HEAD)"
+
+# Also create an unmerged branch commit descending from c4 (NOT on main)
+git -C "$trusted_repo" checkout -q -b hotfix-unmerged
+printf 'hotfix\n' >"$trusted_repo/hotfix.txt"
+git -C "$trusted_repo" add hotfix.txt
+git -C "$trusted_repo" commit -q -m "unmerged hotfix"
+unmerged_hotfix_sha="$(git -C "$trusted_repo" rev-parse HEAD)"
+git -C "$trusted_repo" checkout -q main
 
 # Stub bin directory
 stub_bin="$tmp_root/bin"
@@ -290,6 +299,22 @@ assert_fails_with \
     bash "$script" deploy
 [[ ! -f "$cdir/state/bun.log" ]] || fail "pipeline drift must block bun"
 
+# .gcloudignore drift on main also blocks deploying an older commit
+gcloudignore_repo="$tmp_root/gcloudignore-drift"
+git clone -q "$trusted_repo" "$gcloudignore_repo"
+git -C "$gcloudignore_repo" config user.email "test@divine.video"
+git -C "$gcloudignore_repo" config user.name "Test"
+git -C "$gcloudignore_repo" config commit.gpgsign false
+printf 'target/\n*.secret\n' >"$gcloudignore_repo/.gcloudignore"
+git -C "$gcloudignore_repo" add .gcloudignore
+git -C "$gcloudignore_repo" commit -q -m "tighten gcloudignore"
+printf '{"inputs":{"ref":"%s"}}\n' "$c4" >"$event_file"
+assert_fails_with \
+  "validate refuses older commit when .gcloudignore differs from main" \
+  "Deploy pipeline file '.gcloudignore' differs" \
+  env TRUSTED_DIR="$gcloudignore_repo" GITHUB_EVENT_NAME="workflow_dispatch" GITHUB_EVENT_PATH="$event_file" \
+    bash "$script" validate
+
 # --- Test 7: happy-path deploy advances serving commit c3 -> c4 (and accepts bare short-SHA serving tag) ---
 cdir="$tmp_root/case-happy"
 setup_case "$cdir" "$c4"
@@ -367,6 +392,19 @@ PATH="$stub_bin:$PATH" STUB_STATE_DIR="$cdir/state" \
 [[ ! -f "$cdir/state/bun.log" ]] || fail "stale workflow_run must not downgrade production"
 grep -q "newer commit" "$summary_file" || fail "missing newer-commit skip summary"
 pass "stale workflow_run skips cleanly instead of downgrading production"
+
+# Unmerged branch commit descending from target_sha must NOT silently skip green
+cdir="$tmp_root/case-unmerged-serving"
+setup_case "$cdir" "$c4"
+make_service_json "keycast-00275-hotfix" "$unmerged_hotfix_sha" "build-hotfix" "" >"$cdir/state/service.json"
+assert_fails_with \
+  "workflow_run fails closed when production runs an unmerged branch descending from target" \
+  "Refusing to downgrade or overwrite production" \
+  env PATH="$stub_bin:$PATH" STUB_STATE_DIR="$cdir/state" \
+    TRUSTED_DIR="$trusted_repo" SOURCE_DIR="$cdir/source" TARGET_SHA="$c4" \
+    GITHUB_EVENT_NAME="workflow_run" \
+    bash "$script" deploy
+[[ ! -f "$cdir/state/bun.log" ]] || fail "unmerged branch serving must not run bun"
 
 # --- Test 10: manual workflow_dispatch refuses to downgrade production ---
 cdir="$tmp_root/case-manual-downgrade"
@@ -522,6 +560,12 @@ assert "      group: keycast-cloudrun-production" in lines, (
 )
 assert "      cancel-in-progress: false" in lines, (
     "jobs.deploy concurrency must set cancel-in-progress: false"
+)
+assert "    timeout-minutes: 60" in lines, (
+    "jobs.deploy must allow 60 minutes (headroom above 40m cloudbuild timeout)"
+)
+assert "          ref: refs/heads/main" in lines, (
+    "trusted checkout must pin ref: refs/heads/main (not stale github.sha)"
 )
 assert "vars.AUTO_DEPLOY_PRODUCTION == 'true'" in text, (
     "deploy-production.yaml must gate workflow_run behind vars.AUTO_DEPLOY_PRODUCTION == 'true'"

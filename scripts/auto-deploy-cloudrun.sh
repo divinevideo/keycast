@@ -34,6 +34,8 @@ readonly REQUIRED_VARIABLES=(
 # an older commit of main, require these to match trusted `main` so an older
 # commit cannot execute older release pipeline code.
 readonly PIPELINE_FILES=(
+  .gcloudignore
+  bunfig.toml
   cloudbuild.yaml
   package.json
   scripts/check-cloudbuild-context.sh
@@ -118,9 +120,9 @@ resolve_target_sha() {
   printf '%s\n' "$resolved"
 }
 
-verify_first_parent_main() {
+is_on_first_parent_main() {
   local trusted_dir="$1"
-  local target_sha="$2"
+  local sha="$2"
   local first_parents
 
   if [[ "$(git -C "$trusted_dir" rev-parse --is-shallow-repository)" == "true" ]]; then
@@ -128,7 +130,14 @@ verify_first_parent_main() {
   fi
 
   first_parents=$(git -C "$trusted_dir" rev-list --first-parent HEAD)
-  if ! grep -Fxq "$target_sha" <<<"$first_parents"; then
+  grep -Fxq "$sha" <<<"$first_parents"
+}
+
+verify_first_parent_main() {
+  local trusted_dir="$1"
+  local target_sha="$2"
+
+  if ! is_on_first_parent_main "$trusted_dir" "$target_sha"; then
     die "Target commit ${target_sha:0:12} is not on the first-parent history of main."
   fi
 }
@@ -348,6 +357,7 @@ deploy() {
 
   if ! git -C "$trusted_dir" merge-base --is-ancestor "$previous_sha" "$target_sha" 2>/dev/null; then
     if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_run" ]] &&
+      is_on_first_parent_main "$trusted_dir" "$previous_sha" &&
       git -C "$trusted_dir" merge-base --is-ancestor "$target_sha" "$previous_sha" 2>/dev/null; then
       note "Production already runs newer commit ${previous_sha} (${previous_revision}); skipping older commit ${target_sha}."
       summary "## Keycast Cloud Run Deploy Skipped"
