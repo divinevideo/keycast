@@ -68,8 +68,8 @@ pub use user::{
     og_diviner_cutoff, AccountDeletionOutcome, AccountStatusRow, AccountStatusWithMinorRow,
     AdminUserDetails, AdminUserLookup, AdminUserMatchKind, ClaimConsumeOutcome, ConditionalWrite,
     DeleteAccountResult, FinalizeEmailOutcome, FullAdminStatusRow, KeyEgressPolicyRow,
-    PendingEmailChange, PendingEmailSide, SetVerifiedMinorOutcome, UserRepository,
-    VerificationTokenData, VerifiedMinorRow,
+    PendingEmailChange, PendingEmailSide, RecordEmailMarketingConsentOutcome,
+    SetVerifiedMinorOutcome, UserRepository, VerificationTokenData, VerifiedMinorRow,
 };
 pub use user_identity::{
     CreateSocialAccountOutcome, EmailMatch, LinkSocialIdentityOutcome, LinkedIdentity,

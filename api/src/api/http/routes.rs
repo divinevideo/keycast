@@ -222,6 +222,10 @@ pub fn api_routes(
         .route("/user/bunker", get(auth::get_bunker_url))
         .route("/user/pubkey", get(auth::get_pubkey))
         .route("/user/account", get(auth::get_account_status))
+        .route(
+            "/user/email-marketing-consent",
+            post(auth::record_email_marketing_consent),
+        )
         .route("/user/profile", get(auth::get_profile))
         .route("/user/atproto/status", get(atproto::atproto_status))
         .route("/user/sessions", get(auth::list_sessions))

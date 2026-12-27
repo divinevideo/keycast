@@ -33,9 +33,9 @@ use keycast_core::metrics::METRICS;
 use keycast_core::password_policy::{validate_new_password, PasswordPolicyError};
 use keycast_core::repositories::{
     AccountStatusWithMinorRow, AuthEventRepository, CreateOAuthAuthorizationParams,
-    KeyEgressPolicyRow, MaterializePendingRegistrationOutcome, OAuthAuthorizationRepository,
-    OAuthCodeData, OAuthCodeRepository, PersonalKeysRepository, PolicyRepository,
-    SupportAdminRepository, UserRepository,
+    EmailMarketingConsent, KeyEgressPolicyRow, MaterializePendingRegistrationOutcome,
+    OAuthAuthorizationRepository, OAuthCodeData, OAuthCodeRepository, PersonalKeysRepository,
+    PolicyRepository, RecordEmailMarketingConsentOutcome, SupportAdminRepository, UserRepository,
 };
 use keycast_core::secret_pool::SecretPoolError;
 use keycast_core::traits::CustomPermission;
@@ -472,6 +472,21 @@ pub struct AccountStatusResponse {
     /// True when raw-key egress (`POST /user/export-key` and `POST /user/change-key`)
     /// is disabled by policy (protected minor or recovered Vine account).
     pub key_egress_blocked: bool,
+    /// Tri-state email marketing consent (`never_asked`, `declined`, or `opted_in`).
+    pub email_marketing_consent: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordEmailMarketingConsentRequest {
+    pub marketing_consent: bool,
+    #[serde(default)]
+    pub app_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordEmailMarketingConsentResponse {
+    pub consent: String,
+    pub recorded: bool,
 }
 
 impl AccountStatusResponse {
@@ -491,6 +506,7 @@ impl AccountStatusResponse {
             verified_minor,
             verified_minor_at,
             is_recovered_vine,
+            email_marketing_consent,
         } = row;
         let active = status.is_active();
         AccountStatusResponse {
@@ -507,6 +523,7 @@ impl AccountStatusResponse {
             verified_minor,
             verified_minor_at,
             key_egress_blocked: verified_minor || is_recovered_vine,
+            email_marketing_consent,
         }
     }
 }
@@ -3562,6 +3579,54 @@ pub async fn get_account_status(
     }
 }
 
+/// Record the authenticated user's initial email marketing consent decision (`opted_in` or
+/// `declined`). Restricted to first-party app or browser sessions (never third-party OAuth apps)
+/// and strictly one-time: rows already answered remain untouched.
+pub async fn record_email_marketing_consent(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Json(req): Json<RecordEmailMarketingConsentRequest>,
+) -> Result<Json<RecordEmailMarketingConsentResponse>, AuthError> {
+    let tenant_id = tenant.0.id;
+    let user_pubkey = extract_user_for_authorization_management(&headers, tenant_id).await?;
+    let consent = EmailMarketingConsent::from(Some(req.marketing_consent));
+    let app_version = req
+        .app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(64).collect::<String>());
+
+    let user_repo = UserRepository::new(pool);
+    match user_repo
+        .record_email_marketing_consent(
+            &user_pubkey,
+            tenant_id,
+            consent,
+            "mobile_post_signup",
+            app_version.as_deref(),
+        )
+        .await?
+    {
+        RecordEmailMarketingConsentOutcome::Recorded(saved) => {
+            Ok(Json(RecordEmailMarketingConsentResponse {
+                consent: saved.as_str().to_string(),
+                recorded: true,
+            }))
+        }
+        RecordEmailMarketingConsentOutcome::AlreadyRecorded(existing) => {
+            Ok(Json(RecordEmailMarketingConsentResponse {
+                consent: existing.as_str().to_string(),
+                recorded: false,
+            }))
+        }
+        RecordEmailMarketingConsentOutcome::NotEligible => Err(AuthError::BadRequest(
+            "Email marketing consent requires a verified email on the account".to_string(),
+        )),
+    }
+}
+
 /// Update username (for NIP-05) - the only profile data we store server-side
 /// Client should publish kind 0 profile events to relays via bunker URL
 /// Also syncs username to divine-name-server for NIP-05 on divine.video
@@ -6430,12 +6495,14 @@ mod tests {
                 verified_minor: true,
                 verified_minor_at: Some(chrono::Utc::now()),
                 is_recovered_vine: false,
+                email_marketing_consent: "never_asked".to_string(),
             },
         );
         // verified_minor surfaces even though the account is active (not gated).
         assert!(resp.verified_minor);
         assert!(resp.verified_minor_at.is_some());
         assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "never_asked");
         assert!(resp.account_status.is_none());
         assert!(resp.suspended_reason.is_none());
         assert_eq!(resp.email, "a@b.com");
@@ -6455,12 +6522,14 @@ mod tests {
                 verified_minor: true,
                 verified_minor_at: None,
                 is_recovered_vine: false,
+                email_marketing_consent: "declined".to_string(),
             },
         );
         // Regression guard: verified_minor stays true when suspended, while
         // account_status / suspended_reason now populate.
         assert!(resp.verified_minor);
         assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "declined");
         assert_eq!(resp.account_status.as_deref(), Some("suspended"));
         assert_eq!(resp.suspended_reason.as_deref(), Some("reason"));
         assert_eq!(resp.email, ""); // None -> default
@@ -6480,10 +6549,12 @@ mod tests {
                 verified_minor: false,
                 verified_minor_at: None,
                 is_recovered_vine: true,
+                email_marketing_consent: "opted_in".to_string(),
             },
         );
         assert!(!resp.verified_minor);
         assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "opted_in");
     }
 
     #[test]
@@ -6499,6 +6570,7 @@ mod tests {
                 verified_minor: false,
                 verified_minor_at: None,
                 is_recovered_vine: false,
+                email_marketing_consent: "never_asked".to_string(),
             },
         );
         assert!(!resp.verified_minor);

@@ -1,6 +1,7 @@
 // ABOUTME: Data access for sign-in providers (Google, Apple) linked to Keycast accounts
 // ABOUTME: Finds, links and creates accounts by provider subject inside short transactions
 
+use super::email_marketing::EmailMarketingConsent;
 use super::RepositoryError;
 use crate::social_login::SocialProvider;
 use chrono::Utc;
@@ -30,6 +31,12 @@ pub struct NewSocialAccount<'a> {
     pub provider: SocialProvider,
     pub subject: &'a str,
     pub mailbox_proved: bool,
+    /// Tri-state email marketing consent answer captured at social sign-up.
+    pub email_marketing_consent: EmailMarketingConsent,
+    /// Server-derived provenance string (e.g. `mobile_social_signup` or `web_social_signup`).
+    pub email_marketing_consent_source: Option<&'a str>,
+    /// Client app version recorded alongside the consent answer.
+    pub email_marketing_consent_app_version: Option<&'a str>,
 }
 
 /// Result of [`UserIdentityRepository::create_account`].
@@ -208,15 +215,35 @@ impl UserIdentityRepository {
         }
 
         let now = Utc::now();
+        let consent = account.email_marketing_consent;
+        let consent_state = consent.as_str();
+        let consent_at = match consent {
+            EmailMarketingConsent::NeverAsked => None,
+            _ => Some(now),
+        };
+        let consent_source = match consent {
+            EmailMarketingConsent::NeverAsked => None,
+            _ => account.email_marketing_consent_source,
+        };
+        let consent_app_version = match consent {
+            EmailMarketingConsent::NeverAsked => None,
+            _ => account.email_marketing_consent_app_version,
+        };
         let inserted = sqlx::query(
             "INSERT INTO users (pubkey, tenant_id, email, password_hash, email_verified,
-                                created_at, updated_at)
-             VALUES ($1, $2, $3, NULL, true, $4, $4)",
+                                created_at, updated_at,
+                                email_marketing_consent, email_marketing_consent_at,
+                                email_marketing_consent_source, email_marketing_consent_app_version)
+             VALUES ($1, $2, $3, NULL, true, $4, $4, $5, $6, $7, $8)",
         )
         .bind(account.pubkey)
         .bind(account.tenant_id)
         .bind(account.email)
         .bind(now)
+        .bind(consent_state)
+        .bind(consent_at)
+        .bind(consent_source)
+        .bind(consent_app_version)
         .execute(&mut *tx)
         .await;
         match inserted.map_err(RepositoryError::from) {

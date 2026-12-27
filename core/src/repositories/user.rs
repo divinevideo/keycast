@@ -410,6 +410,18 @@ pub struct AccountStatusWithMinorRow {
     pub verified_minor: bool,
     pub verified_minor_at: Option<DateTime<Utc>>,
     pub is_recovered_vine: bool,
+    pub email_marketing_consent: String,
+}
+
+/// Outcome of [`UserRepository::record_email_marketing_consent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordEmailMarketingConsentOutcome {
+    /// Transitioned `never_asked` -> `opted_in` or `declined`.
+    Recorded(super::email_marketing::EmailMarketingConsent),
+    /// Consent had already been recorded earlier (`opted_in` or `declined`); row left untouched.
+    AlreadyRecorded(super::email_marketing::EmailMarketingConsent),
+    /// User does not exist, lacks a verified email, or supplied `NeverAsked`.
+    NotEligible,
 }
 
 /// Verified-minor flag + timestamp for `get_verified_minor`.
@@ -1583,7 +1595,8 @@ impl UserRepository {
         sqlx::query_as(
             "SELECT email, email_verified, password_hash IS NOT NULL AS has_password, \
                     status, suspended_reason, verified_minor, verified_minor_at, \
-                    (vine_id IS NOT NULL) AS is_recovered_vine \
+                    (vine_id IS NOT NULL) AS is_recovered_vine, \
+                    email_marketing_consent \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
         .bind(pubkey)
@@ -1591,6 +1604,77 @@ impl UserRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(Into::into)
+    }
+
+    /// Record an account owner's initial email marketing consent decision (`opted_in` or
+    /// `declined`). Strictly one-time: only transitions rows currently in `never_asked` with a
+    /// verified email, so prior answers and unsubscribes are never overwritten.
+    pub async fn record_email_marketing_consent(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+        consent: super::email_marketing::EmailMarketingConsent,
+        source: &str,
+        app_version: Option<&str>,
+    ) -> Result<RecordEmailMarketingConsentOutcome, RepositoryError> {
+        use super::email_marketing::EmailMarketingConsent;
+
+        if matches!(consent, EmailMarketingConsent::NeverAsked) {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        }
+
+        let now = Utc::now();
+        let updated: Option<(String,)> = sqlx::query_as(
+            "UPDATE users
+             SET email_marketing_consent = $1,
+                 email_marketing_consent_at = $2,
+                 email_marketing_consent_source = $3,
+                 email_marketing_consent_app_version = $4,
+                 updated_at = $2
+             WHERE pubkey = $5
+               AND tenant_id = $6
+               AND email IS NOT NULL
+               AND email_verified = true
+               AND email_marketing_consent = 'never_asked'
+             RETURNING email_marketing_consent",
+        )
+        .bind(consent.as_str())
+        .bind(now)
+        .bind(source)
+        .bind(app_version)
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if updated.is_some() {
+            return Ok(RecordEmailMarketingConsentOutcome::Recorded(consent));
+        }
+
+        let existing: Option<(Option<String>, Option<bool>, String)> = sqlx::query_as(
+            "SELECT email, email_verified, email_marketing_consent
+             FROM users
+             WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some((email, email_verified, current_raw)) = existing else {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        };
+        if email.is_none() || email_verified != Some(true) {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        }
+        let current =
+            EmailMarketingConsent::from_db(&current_raw).map_err(RepositoryError::Integrity)?;
+        match current {
+            EmailMarketingConsent::NeverAsked => {
+                Ok(RecordEmailMarketingConsentOutcome::NotEligible)
+            }
+            already => Ok(RecordEmailMarketingConsentOutcome::AlreadyRecorded(already)),
+        }
     }
 
     /// Get user's account status fields for admin queries.
