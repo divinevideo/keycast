@@ -17,10 +17,14 @@
 
 	// Fetch account status when auth method is confirmed as cookie
 	let accountStatusFetched = $state(false);
+	let tikTokAvailable = $state(false);
 	$effect(() => {
 		if (authMethod === 'cookie' && !accountStatusFetched) {
 			accountStatusFetched = true;
 			fetchAccountStatus();
+			api.get<{ enabled: boolean }>('/oauth/tiktok/status')
+				.then(({ enabled }) => { tikTokAvailable = enabled === true; })
+				.catch(() => { tikTokAvailable = false; });
 		}
 	});
 
@@ -280,6 +284,16 @@
 		</div>
 	{:else}
 	<AtprotoSettingsCard />
+
+	{#if tikTokAvailable && authMethod === 'cookie' && accountStatus?.public_key === user?.pubkey}
+		<div class="section">
+			<div class="section-header">
+				<h2>Sign in with TikTok</h2>
+				<p>Add or remove TikTok as a way to sign in to Divine. Your profile and posting permissions stay the same.</p>
+			</div>
+			<a data-sveltekit-reload href="/api/oauth/tiktok" class="btn-primary">Manage TikTok sign-in</a>
+		</div>
+	{/if}
 
 	<!-- Password Verification Section (Always Visible) -->
 	<div class="section">
