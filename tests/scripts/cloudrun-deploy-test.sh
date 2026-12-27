@@ -397,6 +397,63 @@ new_state "$c1" "$c4"
 run validate "$(forward "$c3" "$c1")"
 expect_failure "The release pipeline changed between source_sha and main: package.json deploy scripts"
 
+# ------------------------------------------------------------- digest-only
+
+# Cloud Run resolves a tagged service template to repository@digest on
+# revisions. Only the settled service template still identifies this tag.
+digest_only_revision() {
+	local file="$state/revisions/$1.json"
+	jq '.spec.containers[0].image = .status.imageDigest' "$file" >"$state/r.tmp"
+	mv "$state/r.tmp" "$file"
+}
+
+case_name="release accepts resolved revision digests before and after deployment"
+new_state "$c1" "$c2"
+digest_only_revision keycast-00002-rev
+run release "$(forward "$c2" "$c1")" FAKE_RESOLVED_REVISION=1
+expect_success
+
+case_name="a digest-only revision cannot inherit a conflicting template digest"
+new_state "$c1" "$c2"
+digest_only_revision keycast-00002-rev
+jq --arg digest "$(digest_for "$c0")" '.spec.template.spec.containers[0].image += ("@" + $digest)' \
+	"$state/service.json" >"$state/s.tmp"
+mv "$state/s.tmp" "$state/service.json"
+cp "$state/service.json" "$state/service-before.json"
+run release "$(forward "$c2" "$c1")"
+expect_failure "template"
+expect_untouched
+
+case_name="digest-only rollback binds a successful build result to a ready revision"
+new_state "$c2" "$c2"
+digest_only_revision keycast-00003-rev
+digest_only_revision keycast-00002-rev
+jq -n --arg sha "$c1" --arg id "$build_id" --arg repo "$repository" --arg digest "$(digest_for "$c1")" \
+	'[{id:$id, status:"SUCCESS", substitutions:{COMMIT_SHA:$sha},
+		results:{images:[{name:($repo+":"+$sha+"-"+$id),digest:$digest}]}}]' >"$state/history.json"
+run rollback "$(rollback_request "$c1" "$c2")" FAKE_RESOLVED_REVISION=1
+expect_success
+[[ $(jq -r '.spec.template.spec.containers[0].image' "$state/put-body.json") == "$repository:$c1-$build_id@$(digest_for "$c1")" ]] ||
+	fail "rollback did not pin the original build digest"
+
+for bad in commit digest repo id status; do
+	case_name="digest-only rollback rejects an unproven build ($bad)"
+	new_state "$c2" "$c2"
+	digest_only_revision keycast-00002-rev
+	jq -n --arg sha "$c1" --arg other "$c0" --arg id "$build_id" --arg repo "$repository" \
+		--arg digest "$(digest_for "$c1")" --arg bad "$bad" '
+		[{id:$id, status:"SUCCESS", substitutions:{COMMIT_SHA:$sha},
+			results:{images:[{name:($repo+":"+$sha+"-"+$id),digest:$digest}]}}
+			| if $bad == "commit" then .substitutions.COMMIT_SHA = $other
+				elif $bad == "digest" then .results.images[0].digest = "sha256:" + ("0" * 64)
+				elif $bad == "repo" then .results.images[0].name = "different" + .results.images[0].name
+				elif $bad == "id" then .id = "00000000-0000-4000-8000-000000000000"
+				else .status = "FAILURE" end]' >"$state/history.json"
+	run rollback "$(rollback_request "$c1" "$c2")"
+	expect_failure "No ready revision"
+	expect_untouched
+done
+
 # ----------------------------------------------------------------- release
 
 # The image a release of COMMIT by the fake build runs: its unique tag pinned
@@ -437,7 +494,7 @@ expect_clean_logs() {
 	for file in "$output" "$state/summary" "$state"/builds/*.log; do
 		[[ -e "$file" ]] || continue
 		if grep -Eq 'PRIVATE-DETAIL|SECRET-NAME-PRIVATE' "$file" ||
-			grep -v '^::add-mask::' "$file" | grep -Fq fake-access-token; then
+			grep -Fq fake-access-token < <(grep -v '^::add-mask::' "$file"); then
 			fail "private detail or the token reached $(basename "$file")"
 		fi
 	done
@@ -977,7 +1034,7 @@ fi
 grep -Fxq "https://keycast.example.test/healthz/ready" "$state/curl.log" || fail "/healthz/ready was not checked"
 grep -Fq "**Result:** rolled back" "$state/summary" || fail "summary does not report the rollback"
 grep -Fq "**Migrations:** not run" "$state/summary" || fail "summary does not say migrations were not run"
-if grep -Fq "fake-access-token" "$state/curl-args.log" || grep -v '^::add-mask::' "$output" | grep -Fq "fake-access-token"; then
+if grep -Fq "fake-access-token" "$state/curl-args.log" || grep -Fq "fake-access-token" < <(grep -v '^::add-mask::' "$output"); then
 	fail "the access token leaked"
 fi
 

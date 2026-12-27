@@ -276,7 +276,7 @@ The latest revision is usually the one that was rolled back from. `update-traffi
    gcloud run jobs executions list --job=keycast-migrate --region=us-central1 --project=openvine-co --limit=unlimited
    ```
 
-2. Read the pinned revision and the image it runs. The image is `…/keycast:<sha>-<build-id>`; the digest is in `status.imageDigest`. Confirm this is the known-good build.
+2. Read the pinned revision and the image it runs. Confirm the digest in `status.imageDigest` belongs to the known-good build. Cloud Run can show only `…/keycast@sha256:<digest>` on the revision. Match it to the [recorded Cloud Build result](https://docs.cloud.google.com/build/docs/api/reference/rest/v1/projects.builds#builtimage) for `…/keycast:<sha>-<build-id>`. Check that the build succeeded and its commit and build ID match that tag. Stop if you cannot establish the match. The current service template can refer to a different revision while traffic is pinned.
 
    ```bash
    gcloud run services describe keycast --region=us-central1 --project=openvine-co \
@@ -334,7 +334,7 @@ The release commit is then checked out into its own `source/` directory. The aut
 A release then:
 
 1. Reads the service once. The run stops if the service has no resource version, a rollout is in progress, the last rollout failed, traffic is split, a traffic change is pending (tagged routes included), traffic is pinned to a named revision, a route is not one a release keeps (see [Traffic routes](#traffic-routes)), or the service carries a Binary Authorization breakglass annotation.
-2. Stops unless the serving image is tagged `<full-sha>-<build-id>` in the image repository and that commit starts with `expected_current_tag`.
+2. Stops unless the serving image is tagged `<full-sha>-<build-id>` in the image repository and that commit starts with `expected_current_tag`. When Cloud Run resolves the revision to a digest alone, the service template supplies the tag only if that revision is the latest created, latest ready and serving all traffic. Any digest on the template must match the revision.
 3. Stops unless the serving commit is an ancestor of `source_sha` on `main`. Moving to an older or unrelated commit is a rollback.
 
 The revision list used in step 6 is taken before step 1, and the serving revision found in step 1 must be in it. Otherwise another rollout landed while the run was starting, and the run stops.
@@ -345,7 +345,7 @@ The revision list used in step 6 is taken before step 1, and the serving revisio
 A rollback:
 
 1. Applies release steps 1, 2, and 4.
-2. Finds the newest ready revision whose image is `<source_sha>-<build-id>` from the image repository and takes its digest. If none exists, the run stops: the image cannot be verified.
+2. Finds the newest ready revision whose image is `<source_sha>-<build-id>` from the image repository and takes its digest. For a digest-only revision, the workflow requires a successful global Cloud Build result with the exact digest, image repository, commit substitution and matching commit-and-build tag. A current registry tag alone cannot establish that history. If none exists, the run stops: the image cannot be verified.
 3. Replaces the service with the copy read in step 1, changed only in its image, set to that digest. The write carries the copy's resource version, so Cloud Run rejects it if anything changed the service in between. Traffic stays on the latest revision and zero-percent tags keep their revisions, so later releases keep working.
 4. Waits for the rollout, confirms the serving revision runs that digest, and runs the same health checks.
 

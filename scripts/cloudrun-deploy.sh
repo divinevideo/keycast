@@ -317,7 +317,7 @@ read_service() {
 # Sets revision_image, revision_reference (the image without a digest),
 # revision_digest and revision_commit for the given revision.
 read_revision() {
-	local revision_json containers
+	local revision_json containers template_image
 
 	revision_json=$(run_gcloud run revisions describe "$1" --region="$REGION" --format=json)
 	containers=$(jq '.spec.containers | length' <<<"$revision_json")
@@ -325,10 +325,23 @@ read_revision() {
 		die "The serving revision has $containers containers. This workflow only handles a single container."
 
 	revision_image=$(jq -r '.spec.containers[0].image // ""' <<<"$revision_json")
-	revision_reference=${revision_image%%@*}
 	revision_digest=$(jq -r '.status.imageDigest // ""' <<<"$revision_json")
 	revision_digest=${revision_digest##*@}
 	[[ "$revision_digest" =~ $DIGEST_RE ]] || die "Could not read the serving revision's image digest."
+	# Cloud Run resolves a revision's image to repository@digest. The
+	# template's tag identifies this revision only on a settled latest route.
+	if [[ "$revision_image" == "$IMAGE_REPOSITORY@$revision_digest" ]]; then
+		[[ "$service_ready" == True && "$1" == "$serving_revision" ]] ||
+			die "Cannot bind the service template to the serving revision."
+		template_image=$(jq -er --arg name "$1" '
+			select(.status.latestReadyRevisionName == $name and .status.latestCreatedRevisionName == $name)
+			| .spec.template.spec.containers | select(length == 1) | .[0].image
+		' <<<"$service_json") || die "Cannot bind the service template to the serving revision."
+		[[ "$template_image" != *@* || "${template_image#*@}" == "$revision_digest" ]] ||
+			die "The service template digest differs from the serving revision."
+		revision_image=$template_image
+	fi
+	revision_reference=${revision_image%%@*}
 	revision_commit=""
 	if [[ "$revision_reference" == "$IMAGE_REPOSITORY:"* && "${revision_reference#"$IMAGE_REPOSITORY:"}" =~ $BUILD_TAG_RE ]]; then
 		revision_commit=${BASH_REMATCH[1]}
@@ -652,15 +665,41 @@ conditional_put() {
 # Prints the image reference and digest of the newest ready revision that ran
 # source_sha from the image repository, or nothing.
 find_rollback_image() {
-	run_gcloud run revisions list --service="$SERVICE" --region="$REGION" --format=json |
-		jq -r --arg prefix "$IMAGE_REPOSITORY:$source_sha-" '
-			[.[]?
+	local revisions digest_groups group builds='[]' page
+	revisions=$(run_gcloud run revisions list --service="$SERVICE" --region="$REGION" --format=json) || return 1
+	# An older digest-only revision has no service template to consult.
+	# Require the original successful build's result, never today's tag.
+	# Filter on indexed digest fields in small batches. Substitutions alone
+	# are filtered client-side, which would fetch the project's entire history.
+	digest_groups=$(jq -r --arg repo "$IMAGE_REPOSITORY" --arg digest_re "$DIGEST_RE" '
+		[.[]? | (.status.imageDigest // "" | split("@") | last) as $digest
+			| select((.spec.containers[0].image == ($repo + "@" + $digest)) and ($digest | test($digest_re)))
+			| $digest] | unique | range(0;length;20) as $i
+			| .[$i:$i+20] | map(@json) | join(" ")' <<<"$revisions") || return 1
+	while IFS= read -r group; do
+		[[ -n "$group" ]] || continue
+		page=$(run_gcloud builds list --region=global --limit=unlimited \
+			--filter="status=SUCCESS AND results.images.digest:($group)" \
+			--format='json(id,status,substitutions.COMMIT_SHA,results.images)') || return 1
+		builds=$(printf '%s\n' "$builds" "$page" | jq -cs 'add') || return 1
+	done <<<"$digest_groups"
+	printf '%s\n' "$revisions" "$builds" |
+		jq -sr --arg repo "$IMAGE_REPOSITORY" --arg sha "$source_sha" --arg id_re "$BUILD_ID_RE" '
+			($repo + ":" + $sha + "-") as $prefix
+			| [.[1][]? | select(.status == "SUCCESS" and .substitutions.COMMIT_SHA == $sha)
+				| select((.id // "") | test($id_re)) | .id as $id
+				| .results.images[]? | select(.name == $prefix + $id)] as $images
+			| [.[0][]?
 				| select((.spec.containers | length) == 1)
 				| select(any(.status.conditions[]?; .type == "Ready" and .status == "True"))
-				| {created: (.metadata.creationTimestamp // ""),
-					reference: (.spec.containers[0].image // "" | split("@")[0]),
-					digest: (.status.imageDigest // "" | split("@") | last)}
-				| select(.reference | startswith($prefix))]
+				| (.metadata.creationTimestamp // "") as $created
+				| (.spec.containers[0].image // "") as $image
+				| (.status.imageDigest // "" | split("@") | last) as $digest
+				| if $image == ($repo + "@" + $digest) then
+					$images[] | select(.digest == $digest) | .name
+				else
+					$image | split("@")[0] | select(startswith($prefix))
+				end | {created: $created, reference: ., digest: $digest}]
 			| sort_by(.created) | last // empty
 			| "\(.reference) \(.digest)"'
 }

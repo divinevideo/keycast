@@ -202,6 +202,10 @@ put_service() {
 		status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@" + $digest),
 			conditions: [{type: "Ready", status: "True"}]}
 	}' >"$state/revisions/$revision.json"
+	if [[ "${FAKE_RESOLVED_REVISION:-}" == 1 ]]; then
+		jq '.spec.containers[0].image = .status.imageDigest' "$state/revisions/$revision.json" >"$state/r.tmp"
+		mv "$state/r.tmp" "$state/revisions/$revision.json"
+	fi
 	jq --slurpfile body "$body" --arg revision "$revision" --arg fails "${FAKE_ROLLOUT_FAILS:-}" --arg lose_tags "${FAKE_TAGS_LOST:-}" '
 		.metadata.generation += 1
 		| .metadata.resourceVersion = "after-replace"

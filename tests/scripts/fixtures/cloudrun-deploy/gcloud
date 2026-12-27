@@ -109,6 +109,10 @@ case "$1 $2" in
 	cat "$state/builds/$3.json"
 	;;
 "builds list")
+	if [[ "$(flag --filter "$@" || true)" == 'status=SUCCESS AND results.images.digest:('* ]]; then
+		cat "$state/history.json"
+		exit 0
+	fi
 	# Like gcloud: --ongoing keeps only QUEUED and WORKING builds, the filter
 	# status:(PENDING QUEUED WORKING) keeps those three, and without --limit
 	# only the first 50 are printed. Any other listing is unexpected.

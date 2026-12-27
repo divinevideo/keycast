@@ -775,7 +775,18 @@ def deploy(argv):
     )
     containers = dig(described, "spec", "containers")
     served = str(dig(described, "status", "imageDigest", default="")).rpartition("@")[2]
-    if not isinstance(containers, list) or len(containers) != 1 or dig(containers, 0, "image") != image or served != digest:
+    # The latest, serving revision can expose only its resolved digest.
+    # Its service template must still be the exact planned tag and digest.
+    template = dig(service, "spec", "template", "spec", "containers")
+    if (
+        not isinstance(template, list)
+        or len(template) != 1
+        or dig(template, 0, "image") != image
+        or not isinstance(containers, list)
+        or len(containers) != 1
+        or dig(containers, 0, "image") not in (image, f"{REPOSITORY}@{digest}")
+        or served != digest
+    ):
         raise Stop(f"Revision {revision} serves, and it does not run this build's image digest.")
     note(f"Revision {revision} serves 100% of traffic on {digest}.")
 
