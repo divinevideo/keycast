@@ -33,9 +33,9 @@ use keycast_core::metrics::METRICS;
 use keycast_core::password_policy::{validate_new_password, PasswordPolicyError};
 use keycast_core::repositories::{
     AccountStatusWithMinorRow, AuthEventRepository, CreateOAuthAuthorizationParams,
-    MaterializePendingRegistrationOutcome, OAuthAuthorizationRepository, OAuthCodeData,
-    OAuthCodeRepository, PersonalKeysRepository, PolicyRepository, SupportAdminRepository,
-    UserRepository, VerifiedMinorRow,
+    KeyEgressPolicyRow, MaterializePendingRegistrationOutcome, OAuthAuthorizationRepository,
+    OAuthCodeData, OAuthCodeRepository, PersonalKeysRepository, PolicyRepository,
+    SupportAdminRepository, UserRepository,
 };
 use keycast_core::secret_pool::SecretPoolError;
 use keycast_core::traits::CustomPermission;
@@ -79,7 +79,7 @@ pub(crate) const EMAIL_NOT_VERIFIED_MESSAGE: &str =
     "Please verify your email address before continuing. Check your inbox for the verification link.";
 /// Uniform refusal for raw-key egress denied by policy. The message deliberately
 /// does not say *why*, and the code is deliberately the same for every reason, so
-/// neither discloses account state (see `refuse_key_egress_for_verified_minor`).
+/// neither discloses account state (see `refuse_key_egress_by_policy`).
 pub(crate) const PASSWORD_NOT_SET_CODE: &str = "PASSWORD_NOT_SET";
 pub(crate) const PASSWORD_NOT_SET_MESSAGE: &str =
     "This account doesn't have a password yet. Sign in with your provider and start password setup in Account & Security, then follow the link in your email.";
@@ -469,6 +469,9 @@ pub struct AccountStatusResponse {
     pub verified_minor: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_minor_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// True when raw-key egress (`POST /user/export-key` and `POST /user/change-key`)
+    /// is disabled by policy (protected minor or recovered Vine account).
+    pub key_egress_blocked: bool,
 }
 
 impl AccountStatusResponse {
@@ -487,6 +490,7 @@ impl AccountStatusResponse {
             suspended_reason,
             verified_minor,
             verified_minor_at,
+            is_recovered_vine,
         } = row;
         let active = status.is_active();
         AccountStatusResponse {
@@ -502,6 +506,7 @@ impl AccountStatusResponse {
             suspended_reason: if active { None } else { suspended_reason },
             verified_minor,
             verified_minor_at,
+            key_egress_blocked: verified_minor || is_recovered_vine,
         }
     }
 }
@@ -5235,44 +5240,70 @@ pub struct ChangeKeyResponse {
     pub message: String,
 }
 
-/// Refuse a raw-key egress operation (export-key / change-key) for a
-/// `verified_minor` account (support-trust-safety#188).
+/// Refuse a raw-key egress operation (`POST /user/export-key` / `POST /user/change-key`)
+/// for accounts whose Nostr private key must remain under Keycast custody:
 ///
-/// This is the server-side complement to the app-side affordance removal
-/// (#182): Keycast holds the key for a custodial minor, so an ungated
-/// export/change-key over the headless API would let the minor extract or swap
-/// their key with just their password and bypass every other guardrail. Called
-/// at the top of the handler, before the password check and before any key
+/// 1. `verified_minor` accounts (support-trust-safety#188), where raw-key egress
+///    would bypass minor guardrails.
+/// 2. Recovered Vine accounts (`users.vine_id IS NOT NULL`), so an erroneously
+///    claimed or disputed Vine account can never have its `nsec` permanently
+///    extracted or its `personal_keys` row destroyed via `change-key`.
+///
+/// Called at the top of the handler, before the password check and before any key
 /// material is touched, so the least code runs between authentication and the
-/// refusal. The block lifts automatically when `verified_minor` is cleared
-/// (age-up / revocation) — the same flag that drives the DM gate.
+/// refusal.
 ///
-/// Fail closed: only an explicit non-minor status proceeds; `verified_minor` OR
-/// an unresolvable account (no row) is refused. The uniform policy-denial
-/// message leaks no account state; the specific reason is logged server-side.
-async fn refuse_key_egress_for_verified_minor(
+/// Fail closed: only an explicit non-minor, non-recovered-Vine row proceeds; any
+/// policy match OR an unresolvable account (no row) is refused with the uniform
+/// policy-denial message, while the specific reason is logged server-side.
+async fn refuse_key_egress_by_policy(
     user_repo: &UserRepository,
     tenant_id: i64,
     user_pubkey: &str,
     operation: &str,
 ) -> Result<(), AuthError> {
-    let is_non_minor = matches!(
-        user_repo.get_verified_minor(user_pubkey, tenant_id).await?,
-        Some(VerifiedMinorRow {
+    match user_repo
+        .get_key_egress_policy(user_pubkey, tenant_id)
+        .await?
+    {
+        Some(KeyEgressPolicyRow {
             verified_minor: false,
+            is_recovered_vine: false,
+        }) => Ok(()),
+        Some(KeyEgressPolicyRow {
+            verified_minor: true,
             ..
-        })
-    );
-    if !is_non_minor {
-        tracing::warn!(
-            event = "minor_key_egress_denied",
-            user_pubkey = %user_pubkey,
-            operation = %operation,
-            "verified_minor raw-key egress refused"
-        );
-        return Err(AuthError::KeyEgressDenied);
+        }) => {
+            tracing::warn!(
+                event = "minor_key_egress_denied",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "verified_minor raw-key egress refused"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
+        Some(KeyEgressPolicyRow {
+            is_recovered_vine: true,
+            ..
+        }) => {
+            tracing::warn!(
+                event = "vine_key_egress_denied",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "recovered Vine account raw-key egress refused"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
+        None => {
+            tracing::warn!(
+                event = "key_egress_denied_missing_user",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "raw-key egress refused for unresolvable user row"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
     }
-    Ok(())
 }
 
 /// Build an auth event for one raw-key egress outcome.
@@ -5497,7 +5528,7 @@ async fn enforce_key_egress_policy(
     endpoint: &'static str,
     operation: &str,
 ) -> Result<(), AuthError> {
-    match refuse_key_egress_for_verified_minor(user_repo, tenant_id, user_pubkey, operation).await {
+    match refuse_key_egress_by_policy(user_repo, tenant_id, user_pubkey, operation).await {
         Ok(()) => Ok(()),
         Err(AuthError::KeyEgressDenied) => {
             record_key_egress_event(
@@ -6398,11 +6429,13 @@ mod tests {
                 suspended_reason: None,
                 verified_minor: true,
                 verified_minor_at: Some(chrono::Utc::now()),
+                is_recovered_vine: false,
             },
         );
         // verified_minor surfaces even though the account is active (not gated).
         assert!(resp.verified_minor);
         assert!(resp.verified_minor_at.is_some());
+        assert!(resp.key_egress_blocked);
         assert!(resp.account_status.is_none());
         assert!(resp.suspended_reason.is_none());
         assert_eq!(resp.email, "a@b.com");
@@ -6421,15 +6454,55 @@ mod tests {
                 suspended_reason: Some("reason".to_string()),
                 verified_minor: true,
                 verified_minor_at: None,
+                is_recovered_vine: false,
             },
         );
         // Regression guard: verified_minor stays true when suspended, while
         // account_status / suspended_reason now populate.
         assert!(resp.verified_minor);
+        assert!(resp.key_egress_blocked);
         assert_eq!(resp.account_status.as_deref(), Some("suspended"));
         assert_eq!(resp.suspended_reason.as_deref(), Some("reason"));
         assert_eq!(resp.email, ""); // None -> default
         assert!(!resp.email_verified);
+    }
+
+    #[test]
+    fn account_status_recovered_vine_marks_key_egress_blocked() {
+        let resp = AccountStatusResponse::from_account_row(
+            "pk".to_string(),
+            AccountStatusWithMinorRow {
+                email: Some("creator@example.com".to_string()),
+                email_verified: Some(true),
+                has_password: true,
+                status: keycast_core::types::user::UserStatus::Active,
+                suspended_reason: None,
+                verified_minor: false,
+                verified_minor_at: None,
+                is_recovered_vine: true,
+            },
+        );
+        assert!(!resp.verified_minor);
+        assert!(resp.key_egress_blocked);
+    }
+
+    #[test]
+    fn account_status_regular_user_allows_key_egress() {
+        let resp = AccountStatusResponse::from_account_row(
+            "pk".to_string(),
+            AccountStatusWithMinorRow {
+                email: Some("user@example.com".to_string()),
+                email_verified: Some(true),
+                has_password: true,
+                status: keycast_core::types::user::UserStatus::Active,
+                suspended_reason: None,
+                verified_minor: false,
+                verified_minor_at: None,
+                is_recovered_vine: false,
+            },
+        );
+        assert!(!resp.verified_minor);
+        assert!(!resp.key_egress_blocked);
     }
 
     #[test]

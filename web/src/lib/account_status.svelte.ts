@@ -5,6 +5,7 @@ export interface AccountStatus {
     email_verified: boolean;
     has_password: boolean;
     public_key: string;
+    key_egress_blocked?: boolean;
 }
 
 let accountStatus: AccountStatus | null = $state(null);
