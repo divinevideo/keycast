@@ -152,24 +152,32 @@ async fn create_personal_key(
 async fn bearer_for(keys: &Keys) -> String {
     let key_material = NostrKeyMaterial::from_keys(keys.clone());
     let did = nostr_pubkey_to_did(&keys.public_key());
-    UcanBuilder::default()
+    let ucan = UcanBuilder::default()
         .issued_by(&key_material)
         .for_audience(&did)
         .with_lifetime(3600)
-        .with_fact(json!({ "tenant_id": TENANT_ID }))
+        .with_fact(json!({
+            "tenant_id": TENANT_ID,
+            "email": "vine-egress-test@example.com",
+            "redirect_origin": "https://login.divine.video",
+        }))
         .build()
         .expect("build ucan")
         .sign()
         .await
-        .expect("sign ucan")
-        .encode()
-        .expect("encode ucan")
+        .expect("sign ucan");
+    format!("Bearer {}", ucan.encode().expect("encode ucan"))
 }
 
-fn auth_headers(token: &str) -> HeaderMap {
+fn auth_headers(bearer: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-    headers.insert("origin", "https://login.divine.video".parse().unwrap());
+    headers.insert("Authorization", bearer.parse().expect("valid header"));
+    headers.insert("host", "login.divine.video".parse().expect("valid host"));
+    headers.insert("x-forwarded-proto", "https".parse().expect("valid proto"));
+    headers.insert(
+        "origin",
+        "https://login.divine.video".parse().expect("valid origin"),
+    );
     headers
 }
 
