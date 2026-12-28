@@ -116,7 +116,10 @@ async fn lookup(pool: &PgPool, q: &str) -> UserLookupResponse {
         create_test_tenant(),
         State(create_test_auth_state(pool.clone())),
         AuthConfig::full_admin().into_auth(),
-        Query(UserLookupQuery { q: q.to_string() }),
+        Query(UserLookupQuery {
+            q: q.to_string(),
+            exact: false,
+        }),
     )
     .await
     .expect("full admin lookup should succeed")

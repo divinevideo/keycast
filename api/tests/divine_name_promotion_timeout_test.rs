@@ -190,7 +190,10 @@ async fn slow_name_server_demotes_a_stale_local_username() {
         create_test_tenant(),
         State(create_test_auth_state(pool.clone())),
         AuthConfig::full_admin().into_auth(),
-        Query(UserLookupQuery { q: handle.clone() }),
+        Query(UserLookupQuery {
+            q: handle.clone(),
+            exact: false,
+        }),
     )
     .await
     .expect("full admin lookup should succeed")
