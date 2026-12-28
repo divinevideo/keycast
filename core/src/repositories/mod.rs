@@ -69,7 +69,8 @@ pub use user::{
     AdminUserDetails, AdminUserLookup, AdminUserMatchKind, ClaimConsumeOutcome, ConditionalWrite,
     DeleteAccountResult, FinalizeEmailOutcome, FullAdminStatusRow, KeyEgressPolicyRow,
     PendingEmailChange, PendingEmailSide, RecordEmailMarketingConsentOutcome,
-    SetVerifiedMinorOutcome, UserRepository, VerificationTokenData, VerifiedMinorRow,
+    ResetVineClaimOutcome, ResetVineClaimResult, SetVerifiedMinorOutcome, UserRepository,
+    VerificationTokenData, VerifiedMinorRow,
 };
 pub use user_identity::{
     CreateSocialAccountOutcome, EmailMatch, LinkSocialIdentityOutcome, LinkedIdentity,

@@ -3760,6 +3760,303 @@ impl UserRepository {
             bunker_pubkeys,
         }))
     }
+
+    /// Atomically reverse a claim on a preloaded Vine account (`vine_id IS NOT NULL`),
+    /// revoking all active sessions, OAuth/bunker grants, device sessions, ATProto sessions,
+    /// linked social identities, and pending verification/reset tokens while preserving
+    /// `personal_keys`, `vine_id`, `username`, and `display_name`.
+    ///
+    /// Optionally mints a fresh claim token in the same transaction when `new_token` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reset_claimed_vine_account(
+        &self,
+        user_pubkey: &str,
+        tenant_id: i64,
+        actor_pubkey: &str,
+        reason: &str,
+        new_token: Option<&str>,
+        metadata: crate::types::claim_token::ClaimTokenMetadata<'_>,
+    ) -> Result<ResetVineClaimOutcome, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Follow the same lock order as claim consumption (`account_claim_tokens` before `users`).
+        super::ClaimTokenRepository::lock_for_user_in_tx(&mut tx, user_pubkey, tenant_id).await?;
+
+        let user_row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT vine_id, email, (password_hash IS NOT NULL) AS has_password
+             FROM users
+             WHERE pubkey = $1 AND tenant_id = $2
+             FOR UPDATE",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some((vine_id_opt, email_opt, has_password)) = user_row else {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotFound);
+        };
+
+        let Some(vine_id) = vine_id_opt else {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotVineAccount);
+        };
+
+        if email_opt.is_none() && !has_password {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotClaimed);
+        }
+
+        // Collect bunker pubkeys before deleting OAuth authorizations so the caller can
+        // notify the signer daemon after commit.
+        let bunker_pubkeys: Vec<String> = sqlx::query_scalar(
+            "SELECT bunker_public_key FROM oauth_authorizations
+             WHERE user_pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let oauth_authorizations_revoked = sqlx::query(
+            "DELETE FROM oauth_authorizations WHERE user_pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+        sqlx::query("DELETE FROM oauth_codes WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM oauth_device_grants WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let device_sessions_revoked = sqlx::query(
+            "UPDATE oauth_device_sessions
+             SET revoked_at = COALESCE(revoked_at, NOW())
+             WHERE user_pubkey = $1 AND tenant_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+        sqlx::query("DELETE FROM atproto_oauth_sessions WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM email_verification_tokens WHERE user_pubkey = $1")
+            .bind(user_pubkey)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM password_reset_tokens WHERE user_pubkey = $1")
+            .bind(user_pubkey)
+            .execute(&mut *tx)
+            .await?;
+
+        // Stage Apple grant revocations before removing linked social identities.
+        sqlx::query(
+            "SELECT id FROM user_identities WHERE tenant_id = $1 AND user_pubkey = $2
+             AND provider = 'apple' FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(user_pubkey)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO apple_grant_revocations (client_id, encrypted_token)
+             SELECT grant_row.client_id, grant_row.encrypted_token
+             FROM apple_identity_grants grant_row JOIN user_identities identity
+               ON grant_row.identity_id = identity.id
+             WHERE identity.tenant_id = $1 AND identity.user_pubkey = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_pubkey)
+        .execute(&mut *tx)
+        .await?;
+
+        let social_identities_removed =
+            sqlx::query("DELETE FROM user_identities WHERE user_pubkey = $1 AND tenant_id = $2")
+                .bind(user_pubkey)
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as i64;
+
+        // Tombstone any opted-in marketing contact for the previous claimant before clearing email.
+        sqlx::query(
+            "INSERT INTO email_marketing_deletions (tenant_id, email, deleted_at)
+             SELECT tenant_id, email, NOW() FROM users
+             WHERE pubkey = $1 AND tenant_id = $2
+               AND email IS NOT NULL
+               AND email_marketing_consent = 'opted_in'",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO email_marketing_deletions (tenant_id, email, deleted_at)
+             SELECT DISTINCT c.tenant_id, c.old_email, NOW()
+             FROM email_marketing_email_changes c
+             WHERE c.pubkey = $1 AND c.tenant_id = $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM email_marketing_deletions d
+                   WHERE d.tenant_id = c.tenant_id AND d.email = c.old_email
+               )",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM email_marketing_email_changes WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Invalidate any still-open claim tokens before optionally issuing a fresh one.
+        sqlx::query(
+            "UPDATE account_claim_tokens
+             SET expires_at = NOW(),
+                 invalidated_at = NOW(),
+                 invalidated_by = $3,
+                 invalidation_reason = 'claim_reset'
+             WHERE user_pubkey = $1
+               AND tenant_id = $2
+               AND used_at IS NULL
+               AND invalidated_at IS NULL
+               AND expires_at > NOW()",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .bind(actor_pubkey)
+        .execute(&mut *tx)
+        .await?;
+
+        // Reset account credentials and consent back to unclaimed preloaded state while
+        // preserving pubkey, vine_id, username, display_name, and personal_keys.
+        sqlx::query(
+            "UPDATE users
+             SET email = NULL,
+                 password_hash = NULL,
+                 email_verified = false,
+                 email_verification_token = NULL,
+                 email_verification_expires_at = NULL,
+                 email_verification_sent_at = NULL,
+                 password_reset_token = NULL,
+                 password_reset_expires_at = NULL,
+                 pending_email = NULL,
+                 pending_email_old_token = NULL,
+                 pending_email_new_token = NULL,
+                 pending_email_expires_at = NULL,
+                 pending_email_sent_at = NULL,
+                 pending_email_old_confirmed_at = NULL,
+                 pending_email_new_confirmed_at = NULL,
+                 email_marketing_consent = 'never_asked',
+                 email_marketing_consent_at = NULL,
+                 email_marketing_consent_source = NULL,
+                 email_marketing_consent_app_version = NULL,
+                 email_marketing_global_optout = NULL,
+                 email_marketing_optout_observed_at = NULL,
+                 status_version = status_version + 1,
+                 updated_at = $1
+             WHERE pubkey = $2 AND tenant_id = $3 AND vine_id IS NOT NULL",
+        )
+        .bind(Utc::now())
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let new_claim_token = match new_token {
+            Some(tok) => Some(
+                super::ClaimTokenRepository::create_in_tx_with_metadata(
+                    &mut tx,
+                    tok,
+                    user_pubkey,
+                    Some(actor_pubkey),
+                    tenant_id,
+                    metadata,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+
+        super::AdminAuditEventRepository::record_in_transaction(
+            &mut tx,
+            super::AdminAuditEventRecord {
+                tenant_id,
+                actor_pubkey: actor_pubkey.to_string(),
+                action: "vine_claim_reset".to_string(),
+                target_resource_type: "user".to_string(),
+                target_resource_id: Some(user_pubkey.to_string()),
+                target_client_id: None,
+                metadata_json: serde_json::json!({
+                    "vine_id": vine_id,
+                    "reason": reason,
+                    "oauth_authorizations_revoked": oauth_authorizations_revoked,
+                    "device_sessions_revoked": device_sessions_revoked,
+                    "social_identities_removed": social_identities_removed,
+                    "issued_new_token": new_claim_token.is_some(),
+                }),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(ResetVineClaimOutcome::Reset(Box::new(
+            ResetVineClaimResult {
+                pubkey: user_pubkey.to_string(),
+                vine_id,
+                oauth_authorizations_revoked,
+                device_sessions_revoked,
+                social_identities_removed,
+                bunker_pubkeys,
+                new_claim_token,
+            },
+        )))
+    }
+}
+
+/// Result of resetting a claimed preloaded Vine account back to unclaimed state.
+#[derive(Debug)]
+pub struct ResetVineClaimResult {
+    pub pubkey: String,
+    pub vine_id: String,
+    pub oauth_authorizations_revoked: i64,
+    pub device_sessions_revoked: i64,
+    pub social_identities_removed: i64,
+    pub bunker_pubkeys: Vec<String>,
+    pub new_claim_token: Option<crate::types::claim_token::ClaimToken>,
+}
+
+/// Outcome of [`UserRepository::reset_claimed_vine_account`].
+#[derive(Debug)]
+pub enum ResetVineClaimOutcome {
+    Reset(Box<ResetVineClaimResult>),
+    NotFound,
+    NotVineAccount,
+    NotClaimed,
 }
 
 /// Result of account deletion for logging and signer notification.

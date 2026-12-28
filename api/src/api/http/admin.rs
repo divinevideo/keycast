@@ -19,7 +19,8 @@ use keycast_core::repositories::{
     test_redirect_pattern, AdminAuditEventRecord, AdminAuditEventRepository, AdminUserDetails,
     AdminUserLookup, AdminUserMatchKind, AuthEventRepository, ClaimTokenRepository,
     FullAdminStatusRow, OAuthAuthorizationRepository, RegisteredClient, RegisteredClientRepository,
-    RepositoryError, SetVerifiedMinorOutcome, SupportAdminRepository, UserRepository,
+    RepositoryError, ResetVineClaimOutcome, SetVerifiedMinorOutcome, SupportAdminRepository,
+    UserRepository,
 };
 use keycast_core::types::claim_token::{
     generate_claim_token, normalize_claim_attribution_tag, ClaimTokenMetadata,
@@ -870,6 +871,177 @@ pub async fn invalidate_claim_token(
         } else {
             None
         },
+    }))
+}
+
+// ============================================================================
+// POST /api/admin/claim-tokens/reset - Reverse a claim on a recovered Vine account
+// ============================================================================
+
+/// Maximum length for the required audit reason on a Vine claim reset.
+const RESET_VINE_CLAIM_REASON_MAX_LEN: usize = 500;
+
+#[derive(Debug, Deserialize)]
+pub struct ResetVineClaimRequest {
+    pub vine_id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub issue_new_token: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResetVineClaimResponse {
+    pub pubkey: String,
+    pub vine_id: String,
+    pub oauth_authorizations_revoked: i64,
+    pub device_sessions_revoked: i64,
+    pub social_identities_removed: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Reverse a claim on a preloaded Vine account (`vine_id IS NOT NULL`),
+/// revoking all active sessions, OAuth/bunker grants, device sessions, and
+/// linked social identities while preserving `personal_keys`. Optionally
+/// mints a fresh 14-day claim link for the verified owner.
+///
+/// Requires full admin (`is_full_admin`): support admins cannot reset live
+/// claimed accounts.
+pub async fn reset_vine_claim(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    auth: UcanAuth,
+    Json(req): Json<ResetVineClaimRequest>,
+) -> ApiResult<Json<ResetVineClaimResponse>> {
+    let tenant_id = tenant.0.id;
+    let pool = &auth_state.state.db;
+
+    if !is_full_admin(&auth) {
+        tracing::warn!(
+            "Vine claim reset denied (not full admin) for pubkey: {}",
+            &auth.pubkey
+        );
+        return Err(ApiError::forbidden("Full admin access required"));
+    }
+
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::bad_request("reason must not be empty"));
+    }
+    if reason.chars().count() > RESET_VINE_CLAIM_REASON_MAX_LEN {
+        return Err(ApiError::bad_request(format!(
+            "reason must be at most {} characters",
+            RESET_VINE_CLAIM_REASON_MAX_LEN
+        )));
+    }
+
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
+    let user_repo = UserRepository::new(pool.clone());
+    let user_pubkey = user_repo
+        .find_pubkey_by_vine_id(&req.vine_id, tenant_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("User with vine_id {} not found", req.vine_id))
+        })?;
+
+    let candidate_token = req.issue_new_token.then(generate_claim_token);
+    let outcome = user_repo
+        .reset_claimed_vine_account(
+            &user_pubkey,
+            tenant_id,
+            &auth.pubkey,
+            reason,
+            candidate_token.as_deref(),
+            ClaimTokenMetadata {
+                source: source.as_deref(),
+                batch_id: batch_id.as_deref(),
+            },
+        )
+        .await?;
+
+    let result = match outcome {
+        ResetVineClaimOutcome::Reset(result) => result,
+        ResetVineClaimOutcome::NotFound => {
+            return Err(ApiError::not_found(format!(
+                "User with vine_id {} not found",
+                req.vine_id
+            )));
+        }
+        ResetVineClaimOutcome::NotVineAccount => {
+            return Err(ApiError::conflict(
+                "not_a_vine_account: claim reset only applies to preloaded Vine accounts",
+            ));
+        }
+        ResetVineClaimOutcome::NotClaimed => {
+            return Err(ApiError::conflict(
+                "account_unclaimed: account is not currently claimed",
+            ));
+        }
+    };
+
+    super::nostr_rpc::invalidate_account_status_cache(
+        &auth_state.state.account_status_cache,
+        &result.pubkey,
+        tenant_id,
+    )
+    .await;
+
+    if let Some(tx) = &auth_state.auth_tx {
+        use keycast_core::authorization_channel::AuthorizationCommand;
+        for bunker_pubkey in &result.bunker_pubkeys {
+            if let Err(e) = tx
+                .send(AuthorizationCommand::Remove {
+                    bunker_pubkey: bunker_pubkey.clone(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    "Failed to notify signer daemon of bunker removal after Vine claim reset: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let (claim_url, expires_at) = match &result.new_claim_token {
+        Some(ct) => (
+            Some(format!("{}/api/claim?token={}", app_url, ct.token)),
+            Some(ct.expires_at.to_rfc3339()),
+        ),
+        None => (None, None),
+    };
+
+    tracing::info!(
+        event = "vine_claim_reset",
+        vine_id = %result.vine_id,
+        pubkey = %result.pubkey,
+        actor = %auth.pubkey,
+        oauth_authorizations_revoked = result.oauth_authorizations_revoked,
+        device_sessions_revoked = result.device_sessions_revoked,
+        social_identities_removed = result.social_identities_removed,
+        issued_new_token = claim_url.is_some(),
+        "Recovered Vine account claim reset"
+    );
+
+    Ok(Json(ResetVineClaimResponse {
+        pubkey: result.pubkey,
+        vine_id: result.vine_id,
+        oauth_authorizations_revoked: result.oauth_authorizations_revoked,
+        device_sessions_revoked: result.device_sessions_revoked,
+        social_identities_removed: result.social_identities_removed,
+        claim_url,
+        expires_at,
     }))
 }
 

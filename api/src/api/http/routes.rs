@@ -357,6 +357,7 @@ pub fn api_routes(
             "/admin/claim-tokens/invalidate",
             post(admin::invalidate_claim_token),
         )
+        .route("/admin/claim-tokens/reset", post(admin::reset_vine_claim))
         .route(
             "/admin/claim-tokens/stats",
             get(admin::get_claim_token_stats),
