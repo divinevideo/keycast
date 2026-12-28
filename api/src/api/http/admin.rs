@@ -1109,6 +1109,10 @@ pub async fn get_claim_token_stats(
 #[derive(Debug, Deserialize)]
 pub struct UserLookupQuery {
     pub q: String,
+    /// When true, restrict lookup to indexed exact matches (pubkey, npub,
+    /// LOWER(email), LOWER(username), vine_id) and skip fuzzy/substring scans.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1349,8 +1353,8 @@ mod user_lookup_response_tests {
     use super::{
         apply_name_promotion, authoritative_name_promotion_timeout, await_name_promotion_within,
         canonicalize_lookup_query, deduplicate_suggested_users, should_fetch_email_suggestions,
-        AdminUserDetails, CanonicalLookup, UserLookupDetails, UserLookupResponse, UserStatus,
-        ADMIN_NAME_PROMOTION_TIMEOUT,
+        AdminUserDetails, CanonicalLookup, UserLookupDetails, UserLookupQuery, UserLookupResponse,
+        UserStatus, ADMIN_NAME_PROMOTION_TIMEOUT,
     };
     use chrono::Utc;
     use keycast_core::repositories::{AdminUserLookup, AdminUserMatchKind};
@@ -1378,6 +1382,33 @@ mod user_lookup_response_tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn user_lookup_query_exact_defaults_to_false_and_parses_true() {
+        let default_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice"),
+        )
+        .expect("default query should parse")
+        .0;
+        assert_eq!(default_query.q, "alice");
+        assert!(!default_query.exact);
+
+        let exact_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice&exact=true"),
+        )
+        .expect("exact=true should parse")
+        .0;
+        assert_eq!(exact_query.q, "alice");
+        assert!(exact_query.exact);
+
+        let non_exact_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice&exact=false"),
+        )
+        .expect("exact=false should parse")
+        .0;
+        assert_eq!(non_exact_query.q, "alice");
+        assert!(!non_exact_query.exact);
     }
 
     #[test]
@@ -1775,9 +1806,15 @@ pub async fn get_user_lookup(
     let canonical = canonicalize_lookup_query(q, &handle_domain);
 
     let user_repo = UserRepository::new(pool.clone());
-    let mut lookup = user_repo
-        .find_users_for_admin(&canonical.query, tenant_id)
-        .await?;
+    let mut lookup = if query.exact {
+        user_repo
+            .find_users_for_admin_exact(&canonical.query, tenant_id)
+            .await?
+    } else {
+        user_repo
+            .find_users_for_admin(&canonical.query, tenant_id)
+            .await?
+    };
 
     // The Divine name server is authoritative for handles, so consult it for any handle-shaped
     // query even when a local row already matches: a stale local `username` must not shadow the
@@ -1800,7 +1837,7 @@ pub async fn get_user_lookup(
         let resolved = match promoted_name {
             Some(Ok(Some(hex_pubkey))) => Some(
                 user_repo
-                    .find_users_for_admin(&hex_pubkey, tenant_id)
+                    .find_users_for_admin_exact(&hex_pubkey, tenant_id)
                     .await?,
             ),
             _ => None,
@@ -1821,19 +1858,26 @@ pub async fn get_user_lookup(
     // The mailbox reading leads because it is the query exactly as support typed it; the handle
     // reading required stripping a suffix.
     if let Some(email_form) = canonical.email_form.as_deref() {
-        let by_email = user_repo
-            .find_users_for_admin(email_form, tenant_id)
-            .await?;
+        let by_email = if query.exact {
+            user_repo
+                .find_users_for_admin_exact(email_form, tenant_id)
+                .await?
+        } else {
+            user_repo
+                .find_users_for_admin(email_form, tenant_id)
+                .await?
+        };
         lookup = by_email.merge_ranked_results(lookup);
     }
 
-    let suggested_users = if should_fetch_email_suggestions(lookup.authoritative_match) {
-        user_repo
-            .suggest_users_for_admin(&canonical.query, tenant_id)
-            .await?
-    } else {
-        vec![]
-    };
+    let suggested_users =
+        if !query.exact && should_fetch_email_suggestions(lookup.authoritative_match) {
+            user_repo
+                .suggest_users_for_admin(&canonical.query, tenant_id)
+                .await?
+        } else {
+            vec![]
+        };
     let suggested_users = deduplicate_suggested_users(&lookup.users, suggested_users);
 
     let oauth_repo = OAuthAuthorizationRepository::new(pool.clone());

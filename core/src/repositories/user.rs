@@ -3190,6 +3190,28 @@ impl UserRepository {
         query: &str,
         tenant_id: i64,
     ) -> Result<AdminUserLookup, RepositoryError> {
+        self.find_users_for_admin_with_options(query, tenant_id, false)
+            .await
+    }
+
+    /// Indexed-only admin lookup for automated callers (e.g. reclaim worker).
+    /// Matches exact pubkey, npub, LOWER(email), LOWER(username), and vine_id
+    /// without running unindexed REGEXP_REPLACE scans or fuzzy email matching.
+    pub async fn find_users_for_admin_exact(
+        &self,
+        query: &str,
+        tenant_id: i64,
+    ) -> Result<AdminUserLookup, RepositoryError> {
+        self.find_users_for_admin_with_options(query, tenant_id, true)
+            .await
+    }
+
+    async fn find_users_for_admin_with_options(
+        &self,
+        query: &str,
+        tenant_id: i64,
+        exact: bool,
+    ) -> Result<AdminUserLookup, RepositoryError> {
         let normalized_query = query.to_lowercase();
         let (authoritative_pubkeys, primary_loose_pubkeys, email_loose_pubkeys) = if query
             .contains('@')
@@ -3208,20 +3230,25 @@ impl UserRepository {
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await?;
-                let email_pattern = format!("%{}%", escape_like_pattern(&normalized_query));
-                let substring_email: Vec<(String,)> = sqlx::query_as(
-                    "SELECT pubkey FROM users
-                     WHERE email ILIKE $1 ESCAPE '\\'
-                       AND LOWER(email) <> $2
-                       AND tenant_id = $3
-                     ORDER BY LOWER(email), pubkey
-                     LIMIT 20",
-                )
-                .bind(email_pattern)
-                .bind(&normalized_query)
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await?;
+                let substring_email: Vec<(String,)> = if exact {
+                    vec![]
+                } else {
+                    let email_pattern = format!("%{}%", escape_like_pattern(&normalized_query));
+                    sqlx::query_as(
+                        "SELECT pubkey FROM users
+                         WHERE email ILIKE $1 ESCAPE '\\'
+                           AND LOWER(email) <> $2
+                           AND tenant_id = $3
+                           AND email IS NOT NULL
+                         ORDER BY LOWER(email), pubkey
+                         LIMIT 20",
+                    )
+                    .bind(email_pattern)
+                    .bind(&normalized_query)
+                    .bind(tenant_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                };
                 (
                     exact_email.into_iter().map(|row| row.0).collect(),
                     vec![],
@@ -3240,40 +3267,17 @@ impl UserRepository {
                     });
                 }
             }
+        } else if query.len() == 64 && query.chars().all(|character| character.is_ascii_hexdigit())
+        {
+            // Direct 64-char hex pubkey — skip username, vine_id, and email scans.
+            (vec![normalized_query], vec![], vec![])
         } else {
-            let email_pattern =
-                (query.len() >= 3).then(|| format!("%{}%", escape_like_pattern(&normalized_query)));
-            let by_email: Vec<(String,)> = if let Some(email_pattern) = email_pattern {
-                sqlx::query_as(
-                    "SELECT pubkey FROM users
-                     WHERE email ILIKE $1 ESCAPE '\\' AND tenant_id = $2
-                     ORDER BY LOWER(email), pubkey
-                     LIMIT 20",
-                )
-                .bind(email_pattern)
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await?
-            } else {
-                vec![]
-            };
-
-            // Username: case-insensitive, strip dots, hyphens, and underscores.
-            let by_username: Vec<(String,)> = sqlx::query_as(
-                "SELECT pubkey FROM users
-                 WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) = LOWER(REGEXP_REPLACE($1, '[._\\-]', '', 'g'))
-                   AND tenant_id = $2
-                 ORDER BY pubkey
-                 LIMIT 20",
-            )
-            .bind(query)
-            .bind(tenant_id)
-            .fetch_all(&self.pool)
-            .await?;
-
+            // Exact indexed vine_id match (uses idx_users_vine_id_tenant).
             let by_vine_id: Vec<(String,)> = sqlx::query_as(
                 "SELECT pubkey FROM users
-                 WHERE LOWER(vine_id) = LOWER($1) AND tenant_id = $2
+                 WHERE vine_id = $1
+                   AND tenant_id = $2
+                   AND vine_id IS NOT NULL
                  ORDER BY pubkey
                  LIMIT 20",
             )
@@ -3282,50 +3286,115 @@ impl UserRepository {
             .fetch_all(&self.pool)
             .await?;
 
-            let by_hex_pubkey = if query.len() == 64
-                && query.chars().all(|character| character.is_ascii_hexdigit())
-            {
-                vec![query.to_lowercase()]
-            } else {
-                vec![]
-            };
-
-            let by_prefix = if by_username.is_empty() && query.len() >= 3 {
-                // Prefix search fallback (uses B-tree index on LOWER(username))
-                let normalized: String = query
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect::<String>()
-                    .to_lowercase();
-                let pattern = format!("{}%", normalized);
-                let by_prefix: Vec<(String,)> = sqlx::query_as(
+            if exact {
+                // Exact indexed username match (uses idx_users_username_tenant_lower).
+                let by_username: Vec<(String,)> = sqlx::query_as(
                     "SELECT pubkey FROM users
-                     WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) LIKE $1
+                     WHERE LOWER(username) = $1
                        AND tenant_id = $2
+                       AND username IS NOT NULL
                      ORDER BY pubkey
                      LIMIT 20",
                 )
-                .bind(&pattern)
+                .bind(&normalized_query)
+                .bind(tenant_id)
+                .fetch_all(&self.pool)
+                .await?;
+                let authoritative = by_username
+                    .into_iter()
+                    .chain(by_vine_id)
+                    .map(|row| row.0)
+                    .collect();
+                (authoritative, vec![], vec![])
+            } else {
+                let email_pattern = (query.len() >= 3)
+                    .then(|| format!("%{}%", escape_like_pattern(&normalized_query)));
+                let by_email: Vec<(String,)> = if let Some(email_pattern) = email_pattern {
+                    sqlx::query_as(
+                        "SELECT pubkey FROM users
+                         WHERE email ILIKE $1 ESCAPE '\\'
+                           AND tenant_id = $2
+                           AND email IS NOT NULL
+                         ORDER BY LOWER(email), pubkey
+                         LIMIT 20",
+                    )
+                    .bind(email_pattern)
+                    .bind(tenant_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                } else {
+                    vec![]
+                };
+
+                // Username: case-insensitive, strip dots, hyphens, and underscores.
+                let by_username: Vec<(String,)> = sqlx::query_as(
+                    "SELECT pubkey FROM users
+                     WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) = LOWER(REGEXP_REPLACE($1, '[._\\-]', '', 'g'))
+                       AND tenant_id = $2
+                       AND username IS NOT NULL
+                     ORDER BY pubkey
+                     LIMIT 20",
+                )
+                .bind(query)
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await?;
 
-                by_prefix.into_iter().map(|row| row.0).collect()
-            } else {
-                vec![]
-            };
+                let by_vine_id =
+                    if by_vine_id.is_empty() && query.chars().any(|c| c.is_ascii_alphabetic()) {
+                        sqlx::query_as(
+                            "SELECT pubkey FROM users
+                         WHERE LOWER(vine_id) = LOWER($1)
+                           AND tenant_id = $2
+                           AND vine_id IS NOT NULL
+                         ORDER BY pubkey
+                         LIMIT 20",
+                        )
+                        .bind(query)
+                        .bind(tenant_id)
+                        .fetch_all(&self.pool)
+                        .await?
+                    } else {
+                        by_vine_id
+                    };
 
-            let authoritative = by_username
-                .into_iter()
-                .chain(by_vine_id)
-                .map(|row| row.0)
-                .chain(by_hex_pubkey)
-                .collect();
-            (
-                authoritative,
-                by_prefix,
-                by_email.into_iter().map(|row| row.0).collect(),
-            )
+                let by_prefix =
+                    if by_username.is_empty() && by_vine_id.is_empty() && query.len() >= 3 {
+                        let normalized: String = query
+                            .chars()
+                            .filter(|c| c.is_alphanumeric())
+                            .collect::<String>()
+                            .to_lowercase();
+                        let pattern = format!("{}%", normalized);
+                        let by_prefix: Vec<(String,)> = sqlx::query_as(
+                            "SELECT pubkey FROM users
+                         WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) LIKE $1
+                           AND tenant_id = $2
+                           AND username IS NOT NULL
+                         ORDER BY pubkey
+                         LIMIT 20",
+                        )
+                        .bind(&pattern)
+                        .bind(tenant_id)
+                        .fetch_all(&self.pool)
+                        .await?;
+
+                        by_prefix.into_iter().map(|row| row.0).collect()
+                    } else {
+                        vec![]
+                    };
+
+                let authoritative = by_username
+                    .into_iter()
+                    .chain(by_vine_id)
+                    .map(|row| row.0)
+                    .collect();
+                (
+                    authoritative,
+                    by_prefix,
+                    by_email.into_iter().map(|row| row.0).collect(),
+                )
+            }
         };
 
         let authoritative_pubkey_set: std::collections::HashSet<String> =
@@ -4087,7 +4156,7 @@ pub enum AccountDeletionOutcome {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use nostr_sdk::Keys;
+    use nostr_sdk::{Keys, ToBech32};
     use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
 
@@ -5012,6 +5081,96 @@ mod tests {
         for pubkey in username_pubkeys.iter().chain(&email_pubkeys) {
             cleanup_user(&pool, pubkey).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_find_users_for_admin_exact_skips_partial_and_normalized_scans() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let suffix = test_suffix();
+
+        let exact_keys = Keys::generate();
+        let exact_pubkey = exact_keys.public_key().to_hex();
+        let exact_npub = exact_keys.public_key().to_bech32().unwrap();
+        let exact_username = format!("ExactUser-{suffix}");
+        let exact_email = format!("exact-{suffix}@lookup.test");
+        let exact_vine_id = format!("999{suffix}");
+
+        let dotted_pubkey = Keys::generate().public_key().to_hex();
+        let prefix_pubkey = Keys::generate().public_key().to_hex();
+        let substring_email_pubkey = Keys::generate().public_key().to_hex();
+
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, email, email_verified, username, vine_id, created_at, updated_at)
+             VALUES ($1, 1, $2, TRUE, $3, $4, NOW(), NOW())",
+        )
+        .bind(&exact_pubkey)
+        .bind(&exact_email)
+        .bind(&exact_username)
+        .bind(&exact_vine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        create_user_with_username(&pool, &dotted_pubkey, &format!("exact.user-{suffix}")).await;
+        create_user_with_username(&pool, &prefix_pubkey, &format!("exactuser-{suffix}-more")).await;
+        create_user_with_email(
+            &pool,
+            &substring_email_pubkey,
+            &format!("prefix-{exact_email}"),
+        )
+        .await;
+
+        // Exact username match (case-insensitive) excludes dotted/prefix/substring rows.
+        let by_username = repo
+            .find_users_for_admin_exact(&exact_username.to_lowercase(), 1)
+            .await
+            .unwrap();
+        assert_eq!(by_username.users.len(), 1);
+        assert_eq!(by_username.users[0].pubkey, exact_pubkey);
+        assert!(by_username.authoritative_match);
+
+        // Punctuation-stripped query does not match in exact mode.
+        let stripped = repo
+            .find_users_for_admin_exact(&format!("exactuser{suffix}"), 1)
+            .await
+            .unwrap();
+        assert!(stripped.users.is_empty());
+
+        // Exact email match excludes substring emails.
+        let by_email = repo
+            .find_users_for_admin_exact(&exact_email.to_uppercase(), 1)
+            .await
+            .unwrap();
+        assert_eq!(by_email.users.len(), 1);
+        assert_eq!(by_email.users[0].pubkey, exact_pubkey);
+
+        // Exact vine_id, hex pubkey (upper & lower), and npub all resolve cleanly.
+        for query in [
+            exact_vine_id.as_str(),
+            exact_pubkey.as_str(),
+            exact_pubkey.to_uppercase().as_str(),
+            exact_npub.as_str(),
+        ] {
+            let found = repo.find_users_for_admin_exact(query, 1).await.unwrap();
+            assert_eq!(found.users.len(), 1, "expected exact match for {query}");
+            assert_eq!(found.users[0].pubkey, exact_pubkey);
+            assert!(found.authoritative_match);
+        }
+
+        // Missing 64-char hex pubkey returns empty without error.
+        let missing_hex = Keys::generate().public_key().to_hex();
+        let missing = repo
+            .find_users_for_admin_exact(&missing_hex, 1)
+            .await
+            .unwrap();
+        assert!(missing.users.is_empty());
+        assert!(!missing.authoritative_match);
+
+        cleanup_user(&pool, &exact_pubkey).await;
+        cleanup_user(&pool, &dotted_pubkey).await;
+        cleanup_user(&pool, &prefix_pubkey).await;
+        cleanup_user(&pool, &substring_email_pubkey).await;
     }
 
     #[tokio::test]
