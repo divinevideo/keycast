@@ -16,12 +16,12 @@ use axum::{
 use chrono::{Duration, Utc};
 use keycast_core::metrics::METRICS;
 use keycast_core::repositories::{
-    OAuthCodeRepository, PersonalKeysRepository, PolicyRepository, RepositoryError,
-    StoreOAuthCodeParams, UserIdentityRepository, UserRepository,
+    EmailMarketingConsent, OAuthCodeRepository, PersonalKeysRepository, PolicyRepository,
+    RepositoryError, StoreOAuthCodeParams, UserIdentityRepository, UserRepository,
 };
 use keycast_core::social_login::{
-    resolve_social_account, SocialAccountResolution, SocialLoginError, SocialLoginRefusal,
-    SocialProvider, VerifiedSocialIdentity,
+    resolve_social_account_with_consent, SocialAccountResolution, SocialLoginError,
+    SocialLoginRefusal, SocialProvider, SocialSignupConsent, VerifiedSocialIdentity,
 };
 use rand::Rng;
 use secrecy::ExposeSecret;
@@ -120,9 +120,12 @@ pub struct HeadlessSocialLoginRequest {
     pub code_challenge_method: Option<String>,
     #[serde(default)]
     pub state: Option<String>,
-    /// Client app version, recorded with the audit event.
+    /// Client app version, recorded with the audit event and marketing consent.
     #[serde(default)]
     pub app_version: Option<String>,
+    /// Optional marketing-communications opt-in chosen at social sign-up.
+    #[serde(default)]
+    pub marketing_consent: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -498,7 +501,26 @@ pub async fn headless_social_login(
         offer: req.mailbox_proof,
         code: req.mailbox_code.as_deref(),
     };
-    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified, proof).await?;
+    let clamped_app_version = req
+        .app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(MAX_APP_VERSION_CHARS).collect::<String>());
+    let signup_consent = req.marketing_consent.map(|_| SocialSignupConsent {
+        consent: EmailMarketingConsent::from(req.marketing_consent),
+        source: "mobile_social_signup",
+        app_version: clamped_app_version.as_deref(),
+    });
+    let resolution = admit_and_resolve(
+        &mut audit,
+        &auth_state,
+        provider,
+        &verified,
+        proof,
+        signup_consent,
+    )
+    .await?;
 
     let code =
         match issue_authorization_code(pool, tenant_id, &req, &scope, resolution.pubkey()).await {
@@ -549,6 +571,9 @@ pub struct WebSocialLoginRequest {
     pub client_id: String,
     /// The OAuth redirect URI the login page was opened for.
     pub redirect_uri: String,
+    /// Optional marketing-communications opt-in chosen at web social sign-up.
+    #[serde(default)]
+    pub marketing_consent: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -629,7 +654,20 @@ pub async fn web_social_login(
         offer: true,
         code: req.mailbox_code.as_deref(),
     };
-    let resolution = admit_and_resolve(&mut audit, &auth_state, provider, &verified, proof).await?;
+    let signup_consent = req.marketing_consent.map(|_| SocialSignupConsent {
+        consent: EmailMarketingConsent::from(req.marketing_consent),
+        source: "web_social_signup",
+        app_version: None,
+    });
+    let resolution = admit_and_resolve(
+        &mut audit,
+        &auth_state,
+        provider,
+        &verified,
+        proof,
+        signup_consent,
+    )
+    .await?;
 
     let session = match session_cookie(
         &auth_state,
@@ -737,6 +775,7 @@ async fn admit_and_resolve(
     provider: SocialProvider,
     verified: &VerifiedIdToken,
     proof: MailboxProof<'_>,
+    signup_consent: Option<SocialSignupConsent<'_>>,
 ) -> Result<SocialAccountResolution, SocialLoginHttpError> {
     let pool = &auth_state.state.db;
     let tenant_id = audit.tenant_id;
@@ -854,8 +893,16 @@ async fn admit_and_resolve(
     };
 
     let key_manager = auth_state.state.key_manager.as_ref().as_ref();
-    let resolution =
-        match resolve_social_account(pool, key_manager, tenant_id, &verified.identity, mailbox_proved).await {
+    let resolution = match resolve_social_account_with_consent(
+        pool,
+        key_manager,
+        tenant_id,
+        &verified.identity,
+        mailbox_proved,
+        signup_consent,
+    )
+    .await
+    {
             Ok(resolution) => {
                 if let Err(error) = reservation.clear().await {
                     // The account state already changed; failing now would only strand the user.
