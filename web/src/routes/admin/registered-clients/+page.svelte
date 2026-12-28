@@ -26,6 +26,7 @@
 		client_id: string;
 		name: string;
 		allowed_redirect_uris: string[];
+		is_trusted: boolean;
 		created_at: string;
 		updated_at: string;
 	}
@@ -40,12 +41,14 @@
 	let newClientId = $state('');
 	let newClientName = $state('');
 	let newRedirectUris = $state<string[]>(['']);
+	let newIsTrusted = $state(false);
 	let isCreating = $state(false);
 
 	// Edit state — keyed by row id
 	let editingId = $state<number | null>(null);
 	let editName = $state('');
 	let editUris = $state<string[]>([]);
+	let editIsTrusted = $state(false);
 	let isSaving = $state(false);
 
 	// Delete confirm modal
@@ -102,6 +105,7 @@
 		newClientId = '';
 		newClientName = '';
 		newRedirectUris = [''];
+		newIsTrusted = false;
 	}
 
 	async function createClient() {
@@ -127,7 +131,8 @@
 			await api.post<RegisteredClient>('/admin/registered-clients', {
 				client_id: cid,
 				name,
-				allowed_redirect_uris: uris
+				allowed_redirect_uris: uris,
+				is_trusted: newIsTrusted
 			});
 			toast.success(`Created client "${cid}"`);
 			resetNewForm();
@@ -144,6 +149,7 @@
 		editingId = c.id;
 		editName = c.name;
 		editUris = [...c.allowed_redirect_uris];
+		editIsTrusted = c.is_trusted;
 		if (editUris.length === 0) editUris = [''];
 	}
 
@@ -151,6 +157,7 @@
 		editingId = null;
 		editName = '';
 		editUris = [];
+		editIsTrusted = false;
 	}
 
 	function addEditUriRow() {
@@ -178,7 +185,8 @@
 		try {
 			await api.patch<RegisteredClient>(`/admin/registered-clients/${c.id}`, {
 				name,
-				allowed_redirect_uris: uris
+				allowed_redirect_uris: uris,
+				is_trusted: editIsTrusted
 			});
 			toast.success(`Updated "${c.client_id}"`);
 			cancelEdit();
@@ -352,6 +360,14 @@
 					</p>
 				</div>
 
+				<label class="checkbox-row">
+					<input type="checkbox" bind:checked={newIsTrusted} disabled={isCreating} />
+					<span>
+						<strong>Trusted first-party client</strong> — auto-approve valid policy scopes for
+						already-authenticated users without showing account chooser or consent screens.
+					</span>
+				</label>
+
 				<button type="submit" class="btn-primary" disabled={isCreating}>
 					{isCreating ? 'Creating...' : 'Create client'}
 				</button>
@@ -438,6 +454,7 @@
 						<tr>
 							<th>client_id</th>
 							<th>Name</th>
+							<th>Trusted</th>
 							<th>Allowed redirect URIs</th>
 							<th>Created</th>
 							<th>Updated</th>
@@ -453,6 +470,21 @@
 										<input type="text" bind:value={editName} disabled={isSaving} />
 									{:else}
 										{c.name}
+									{/if}
+								</td>
+								<td data-label="Trusted">
+									{#if editingId === c.id}
+										<label class="checkbox-inline">
+											<input type="checkbox" bind:checked={editIsTrusted} disabled={isSaving} />
+											<span>Trusted</span>
+										</label>
+									{:else if c.is_trusted}
+										<span class="trust-badge trusted">
+											<Check size={12} weight="bold" />
+											Trusted
+										</span>
+									{:else}
+										<span class="trust-badge standard">Standard</span>
 									{/if}
 								</td>
 								<td class="uris-cell" data-label="Allowed redirect URIs">
@@ -884,31 +916,75 @@
 
 	.clients-table th:nth-child(1),
 	.clients-table td:nth-child(1) {
-		width: 15%;
+		width: 14%;
 	}
 
 	.clients-table th:nth-child(2),
 	.clients-table td:nth-child(2) {
-		width: 16%;
+		width: 15%;
 	}
 
 	.clients-table th:nth-child(3),
 	.clients-table td:nth-child(3) {
-		width: 32%;
+		width: 10%;
 	}
 
 	.clients-table th:nth-child(4),
-	.clients-table td:nth-child(4),
+	.clients-table td:nth-child(4) {
+		width: 28%;
+	}
+
 	.clients-table th:nth-child(5),
-	.clients-table td:nth-child(5) {
-		width: 13%;
+	.clients-table td:nth-child(5),
+	.clients-table th:nth-child(6),
+	.clients-table td:nth-child(6) {
+		width: 12%;
 	}
 
 	/* Actions holds two fixed-size icon buttons, so it needs a fixed width
 	   rather than a percentage share that collapses on narrower viewports. */
-	.clients-table th:nth-child(6),
-	.clients-table td:nth-child(6) {
+	.clients-table th:nth-child(7),
+	.clients-table td:nth-child(7) {
 		width: 6.5rem;
+	}
+
+	.checkbox-row,
+	.checkbox-inline {
+		display: inline-flex;
+		align-items: flex-start;
+		gap: 0.5rem;
+		font-size: 0.88rem;
+		cursor: pointer;
+		color: var(--color-divine-text);
+	}
+
+	.checkbox-row input[type='checkbox'],
+	.checkbox-inline input[type='checkbox'] {
+		margin-top: 0.2rem;
+		accent-color: var(--color-divine-green);
+	}
+
+	.trust-badge {
+		display: inline-flex;
+		align-items: center;
+		gap: 0.25rem;
+		padding: 0.15rem 0.5rem;
+		border-radius: 9999px;
+		font-size: 0.75rem;
+		font-weight: 600;
+		white-space: nowrap;
+	}
+
+	.trust-badge.trusted {
+		background: color-mix(in srgb, var(--color-divine-green) 15%, var(--color-divine-bg));
+		color: var(--color-divine-green-dark, var(--color-divine-green));
+		border: 1px solid color-mix(in srgb, var(--color-divine-green) 35%, transparent);
+	}
+
+	.trust-badge.standard {
+		background: var(--color-divine-muted);
+		color: var(--color-divine-text-secondary);
+		border: 1px solid var(--color-divine-border);
 	}
 
 	.clients-table th {

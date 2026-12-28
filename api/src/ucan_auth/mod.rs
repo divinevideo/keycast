@@ -13,4 +13,6 @@ pub use dpop::{
 };
 pub use key_material::{NostrKeyMaterial, NostrVerifyKeyMaterial};
 pub(crate) use validation::validate_device_ucan;
-pub use validation::{extract_user_from_ucan, is_server_signed, validate_ucan_token};
+pub use validation::{
+    extract_user_from_ucan, is_server_signed, is_third_party_access_token, validate_ucan_token,
+};

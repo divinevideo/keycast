@@ -1,5 +1,6 @@
 pub mod admin;
 pub mod ap;
+pub mod approval_page;
 pub mod atproto;
 pub mod atproto_oauth;
 pub mod atproto_oauth_metadata;
@@ -27,6 +28,7 @@ pub mod service_provisioning;
 pub mod social_login;
 pub mod social_login_page;
 pub mod teams;
+pub mod tiktok;
 
 pub use routes::*;
 

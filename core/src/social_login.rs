@@ -3,8 +3,8 @@
 
 use crate::encryption::KeyManager;
 use crate::repositories::{
-    CreateSocialAccountOutcome, EmailMatch, LinkSocialIdentityOutcome, NewSocialAccount,
-    RepositoryError, UserIdentityRepository,
+    CreateSocialAccountOutcome, EmailMarketingConsent, EmailMatch, LinkSocialIdentityOutcome,
+    NewSocialAccount, RepositoryError, UserIdentityRepository,
 };
 use nostr_sdk::Keys;
 use sqlx::PgPool;
@@ -181,6 +181,14 @@ pub fn decide_for_email_matches(
 /// request created or linked the same email or subject between the read and the write.
 const MAX_RESOLUTION_ATTEMPTS: usize = 2;
 
+/// Email marketing consent captured when a social login creates a new account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SocialSignupConsent<'a> {
+    pub consent: EmailMarketingConsent,
+    pub source: &'a str,
+    pub app_version: Option<&'a str>,
+}
+
 /// Map a verified provider identity to a Keycast account.
 ///
 /// 1. A linked subject signs in to its account.
@@ -195,6 +203,27 @@ pub async fn resolve_social_account(
     tenant_id: i64,
     identity: &VerifiedSocialIdentity,
     mailbox_proved: bool,
+) -> Result<SocialAccountResolution, SocialLoginError> {
+    resolve_social_account_with_consent(
+        pool,
+        key_manager,
+        tenant_id,
+        identity,
+        mailbox_proved,
+        None,
+    )
+    .await
+}
+
+/// Like [`resolve_social_account`], recording [`SocialSignupConsent`] when this login creates a
+/// brand-new account. Never overwrites consent on an existing or linked account.
+pub async fn resolve_social_account_with_consent(
+    pool: &PgPool,
+    key_manager: &dyn KeyManager,
+    tenant_id: i64,
+    identity: &VerifiedSocialIdentity,
+    mailbox_proved: bool,
+    signup_consent: Option<SocialSignupConsent<'_>>,
 ) -> Result<SocialAccountResolution, SocialLoginError> {
     let repo = UserIdentityRepository::new(pool.clone());
     // Generated and encrypted at most once, outside every transaction.
@@ -273,6 +302,12 @@ pub async fn resolve_social_account(
                         provider: identity.provider,
                         subject: &identity.subject,
                         mailbox_proved,
+                        email_marketing_consent: signup_consent
+                            .map(|c| c.consent)
+                            .unwrap_or(EmailMarketingConsent::NeverAsked),
+                        email_marketing_consent_source: signup_consent.map(|c| c.source),
+                        email_marketing_consent_app_version: signup_consent
+                            .and_then(|c| c.app_version),
                     })
                     .await?
                 {

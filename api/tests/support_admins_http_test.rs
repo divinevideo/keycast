@@ -406,3 +406,118 @@ async fn nip98_login_ignores_grants_from_another_tenant() {
     cleanup(&pool, &pubkey).await;
     delete_tenant(&pool, other_tenant).await;
 }
+
+#[tokio::test]
+async fn nip98_login_refuses_keys_this_service_holds() {
+    ensure_server_nsec();
+    let pool = common::setup_test_db().await;
+    let state = auth_state(pool.clone()).await;
+
+    for table in ["personal_keys", "stored_keys"] {
+        let keys = Keys::generate();
+        let pubkey = keys.public_key().to_hex();
+        SupportAdminRepository::new(pool.clone())
+            .add(TENANT_ID, &pubkey, &full_admin().pubkey)
+            .await
+            .unwrap();
+        let attempt = || {
+            login(
+                tenant_extractor(TENANT_ID),
+                State(state.clone()),
+                nip98_login_headers(&keys),
+                String::new(),
+            )
+        };
+        assert_eq!(attempt().await.unwrap().status(), StatusCode::OK);
+
+        hold_key(&pool, table, &pubkey).await;
+        let denied = attempt().await.unwrap_err().into_response();
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN, "{table}");
+        assert!(denied.headers().get("set-cookie").is_none());
+        cleanup(&pool, &pubkey).await;
+    }
+}
+
+/// Store a key the way an account or a team does.
+async fn hold_key(pool: &PgPool, table: &str, pubkey: &str) {
+    if table == "personal_keys" {
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, created_at, updated_at) VALUES ($1, $2, NOW(), NOW())",
+        )
+        .bind(pubkey)
+        .bind(TENANT_ID)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO personal_keys (user_pubkey, encrypted_secret_key, tenant_id, created_at, updated_at)
+             VALUES ($1, '\\x00', $2, NOW(), NOW())",
+        )
+        .bind(pubkey)
+        .bind(TENANT_ID)
+        .execute(pool)
+        .await
+        .unwrap();
+        return;
+    }
+    let team: i32 = sqlx::query_scalar(
+        "INSERT INTO teams (tenant_id, name, created_at, updated_at) VALUES ($1, 'Key holder', NOW(), NOW()) RETURNING id",
+    )
+    .bind(TENANT_ID)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO stored_keys (tenant_id, team_id, name, pubkey, secret_key, created_at, updated_at)
+         VALUES ($1, $2, 'Team key', $3, '\\x00', NOW(), NOW())",
+    )
+    .bind(TENANT_ID)
+    .bind(team)
+    .bind(pubkey)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn nip98_login_ignores_a_forwarded_host() {
+    ensure_server_nsec();
+    let pool = common::setup_test_db().await;
+    let state = auth_state(pool.clone()).await;
+    let keys = Keys::generate();
+    let pubkey = keys.public_key().to_hex();
+    SupportAdminRepository::new(pool.clone())
+        .add(TENANT_ID, &pubkey, &full_admin().pubkey)
+        .await
+        .unwrap();
+
+    // Signed for this service, but the caller claims another host.
+    let mut headers = nip98_login_headers(&keys);
+    headers.insert(
+        "x-forwarded-host",
+        HeaderValue::from_static("other.example"),
+    );
+    let accepted = login(
+        tenant_extractor(TENANT_ID),
+        State(state.clone()),
+        headers.clone(),
+        String::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepted.status(), StatusCode::OK);
+
+    // Signed for another site.
+    headers.insert("host", HeaderValue::from_static("other.example"));
+    headers.insert("x-forwarded-host", HeaderValue::from_static("localhost"));
+    let replayed = login(
+        tenant_extractor(TENANT_ID),
+        State(state),
+        headers,
+        String::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(replayed.into_response().status(), StatusCode::BAD_REQUEST);
+    cleanup(&pool, &pubkey).await;
+}

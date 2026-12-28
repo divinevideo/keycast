@@ -262,10 +262,19 @@ export async function atprotoAuthorize(
   const headers: Record<string, string> = { Cookie: opts.cookie };
   if (opts.host) headers.Host = opts.host;
 
-  const res = await request.get(
+  const page = await request.get(
     `/api/atproto/oauth/authorize?request_uri=${encodeURIComponent(opts.requestUri)}`,
     { headers, maxRedirects: 0 },
   );
+  const account = (await page.text()).match(/name="account" value="([0-9a-f]{64})"/)?.[1];
+  if (page.status() !== 200 || !account) {
+    throw new Error(`ATProto approval page failed (${page.status()})`);
+  }
+  const res = await request.post("/api/atproto/oauth/authorize", {
+    headers: { ...headers, Origin: new URL(page.url()).origin },
+    form: { request_uri: opts.requestUri, account, decision: "approve" },
+    maxRedirects: 0,
+  });
   if (res.status() !== 303 && res.status() !== 302) {
     throw new Error(`ATProto authorize failed (${res.status()}): ${await res.text()}`);
   }

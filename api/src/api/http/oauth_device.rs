@@ -3,7 +3,7 @@
 use axum::{
     extract::{rejection::FormRejection, Query, State},
     http::{header, HeaderMap, StatusCode},
-    response::{Html, IntoResponse, Redirect, Response},
+    response::{IntoResponse, Redirect, Response},
     Extension, Form, Json,
 };
 use chrono::{DateTime, Utc};
@@ -30,6 +30,7 @@ use crate::{
 };
 
 use super::{
+    approval_page::approval_page,
     atproto_oauth_metadata::{app_origin, endpoint},
     auth::{extract_ucan_from_cookie, sign_server_ucan},
     html_safety::{escape_attr, escape_html},
@@ -405,15 +406,12 @@ pub async fn revoke(
 }
 
 fn verification_html(status: StatusCode, content: &str) -> Response {
-    no_store((
+    no_store(approval_page(
         status,
-        [
-            // Form POSTs need a same-origin Origin header. Limit the Referer to its origin.
-            (header::REFERRER_POLICY, "strict-origin"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"),
-        ],
-        Html(include_str!("oauth_device_page.html").replace("<!-- content -->", content)),
-    ).into_response())
+        "Sign in to Divine TV",
+        false,
+        content,
+    ))
 }
 
 fn code_prompt(invalid: bool) -> Response {

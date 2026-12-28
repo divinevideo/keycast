@@ -209,3 +209,50 @@ async fn consumes_and_rotates_refresh_token_artifacts() {
         .unwrap();
     assert!(missing_old.is_none());
 }
+
+#[tokio::test]
+async fn a_request_is_approved_once_and_only_before_it_expires() {
+    let pool = common::setup_test_db().await;
+    let repo = AtprotoOAuthSessionRepository::new(pool.clone());
+    let user_pubkey = Keys::generate().public_key().to_hex();
+    let did = "did:plc:testonce";
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, atproto_enabled, atproto_state, atproto_did, created_at, updated_at)
+         VALUES ($1, 1, true, 'ready', $2, NOW(), NOW())",
+    )
+    .bind(&user_pubkey)
+    .bind(did)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (minutes, approvals) in [(10, [true, false]), (-1, [false, false])] {
+        let request_uri = format!("urn:ietf:params:oauth:request_uri:{}", Uuid::new_v4());
+        repo.create_par(CreateAtprotoOAuthSessionParams {
+            tenant_id: 1,
+            client_id: "https://client.example".to_string(),
+            redirect_uri: "https://client.example/callback".to_string(),
+            scope: "atproto".to_string(),
+            state: None,
+            code_challenge: Some("challenge".to_string()),
+            code_challenge_method: Some("S256".to_string()),
+            request_uri: request_uri.clone(),
+            par_expires_at: Utc::now() + Duration::minutes(minutes),
+            dpop_jkt: None,
+            dpop_nonce: None,
+            client_auth_method: "none".to_string(),
+            client_auth_alg: None,
+            client_auth_kid: None,
+            client_auth_jkt: None,
+        })
+        .await
+        .unwrap();
+        for approved in approvals {
+            let answer = repo
+                .approve_request(&request_uri, &user_pubkey, did)
+                .await
+                .unwrap();
+            assert_eq!(answer.is_some(), approved);
+        }
+    }
+}

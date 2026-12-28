@@ -17,10 +17,14 @@
 
 	// Fetch account status when auth method is confirmed as cookie
 	let accountStatusFetched = $state(false);
+	let tikTokAvailable = $state(false);
 	$effect(() => {
 		if (authMethod === 'cookie' && !accountStatusFetched) {
 			accountStatusFetched = true;
 			fetchAccountStatus();
+			api.get<{ enabled: boolean }>('/oauth/tiktok/status')
+				.then(({ enabled }) => { tikTokAvailable = enabled === true; })
+				.catch(() => { tikTokAvailable = false; });
 		}
 	});
 
@@ -281,6 +285,16 @@
 	{:else}
 	<AtprotoSettingsCard />
 
+	{#if tikTokAvailable && authMethod === 'cookie' && accountStatus?.public_key === user?.pubkey}
+		<div class="section">
+			<div class="section-header">
+				<h2>Sign in with TikTok</h2>
+				<p>Add or remove TikTok as a way to sign in to Divine. Your profile and posting permissions stay the same.</p>
+			</div>
+			<a data-sveltekit-reload href="/api/oauth/tiktok" class="btn-primary">Manage TikTok sign-in</a>
+		</div>
+	{/if}
+
 	<!-- Password Verification Section (Always Visible) -->
 	<div class="section">
 		<div class="section-header">
@@ -318,6 +332,18 @@
 	</div>
 
 	{#if isPasswordVerified}
+		{#if accountStatus?.key_egress_blocked}
+			<div class="section">
+				<div class="section-header">
+					<h2>🔑 Private Key Custody</h2>
+					<p>
+						Private key export and key replacement are disabled for this account to keep recovered
+						accounts protected. You can still manage your password, email, and connected sign-in
+						methods below.
+					</p>
+				</div>
+			</div>
+		{:else}
 		<!-- Export Private Key Section -->
 		<div class="section">
 			<div class="section-header">
@@ -354,6 +380,7 @@
 				{/if}
 			</div>
 		</div>
+		{/if}
 
 		<!-- Change Password Section -->
 		<div class="section">
@@ -424,6 +451,7 @@
 			</div>
 		</div>
 
+		{#if !accountStatus?.key_egress_blocked}
 		<!-- Change Private Key Section -->
 		<div class="section danger-section">
 			<div class="section-header">
@@ -464,6 +492,7 @@
 				</button>
 			</div>
 		</div>
+		{/if}
 	{/if}
 	{/if}
 </div>

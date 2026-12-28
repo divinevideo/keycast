@@ -15,8 +15,30 @@ pub struct RegisteredClient {
     pub client_id: String,
     pub name: String,
     pub allowed_redirect_uris: Vec<String>,
+    pub is_trusted: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl RegisteredClient {
+    /// Validate a redirect_uri against this registered client's allowed patterns.
+    pub fn validate_redirect_uri(&self, redirect_uri: &str) -> Result<(), RepositoryError> {
+        if self.allowed_redirect_uris.is_empty() {
+            return Err(RepositoryError::NotFound(format!(
+                "Client '{}' has no allowed redirect URIs",
+                self.client_id
+            )));
+        }
+        for pattern in &self.allowed_redirect_uris {
+            if matches_redirect_pattern(pattern, redirect_uri) {
+                return Ok(());
+            }
+        }
+        Err(RepositoryError::NotFound(format!(
+            "redirect_uri '{}' is not allowed for client '{}'",
+            redirect_uri, self.client_id
+        )))
+    }
 }
 
 /// Pre- and post-update snapshots returned by `RegisteredClientRepository::update`.
@@ -47,6 +69,27 @@ impl RegisteredClientRepository {
         Self { pool }
     }
 
+    /// Look up a registered client by `(client_id, tenant_id)`.
+    /// Returns `None` if `client_id` is not registered for this tenant.
+    pub async fn find_by_client_id(
+        &self,
+        client_id: &str,
+        tenant_id: i64,
+    ) -> Result<Option<RegisteredClient>, RepositoryError> {
+        let row = sqlx::query_as::<_, RegisteredClient>(
+            "SELECT id, tenant_id, client_id, name,
+                    allowed_redirect_uris, is_trusted, created_at, updated_at
+             FROM registered_clients
+             WHERE client_id = $1 AND tenant_id = $2",
+        )
+        .bind(client_id)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row)
+    }
+
     /// Get allowed redirect URIs for a registered client.
     /// Returns None if client_id is not registered (unregistered clients are allowed).
     pub async fn get_allowed_redirect_uris(
@@ -75,27 +118,9 @@ impl RegisteredClientRepository {
         redirect_uri: &str,
         tenant_id: i64,
     ) -> Result<(), RepositoryError> {
-        let allowed = self.get_allowed_redirect_uris(client_id, tenant_id).await?;
-
-        match allowed {
+        match self.find_by_client_id(client_id, tenant_id).await? {
             None => Ok(()), // Unregistered client — allow any HTTPS (existing behavior)
-            Some(patterns) => {
-                if patterns.is_empty() {
-                    return Err(RepositoryError::NotFound(format!(
-                        "Client '{}' has no allowed redirect URIs",
-                        client_id
-                    )));
-                }
-                for pattern in &patterns {
-                    if matches_redirect_pattern(pattern, redirect_uri) {
-                        return Ok(());
-                    }
-                }
-                Err(RepositoryError::NotFound(format!(
-                    "redirect_uri '{}' is not allowed for client '{}'",
-                    redirect_uri, client_id
-                )))
-            }
+            Some(client) => client.validate_redirect_uri(redirect_uri),
         }
     }
 
@@ -105,7 +130,7 @@ impl RegisteredClientRepository {
     pub async fn list(&self, tenant_id: i64) -> Result<Vec<RegisteredClient>, RepositoryError> {
         let rows = sqlx::query_as::<_, RegisteredClient>(
             "SELECT id, tenant_id, client_id, name,
-                    allowed_redirect_uris, created_at, updated_at
+                    allowed_redirect_uris, is_trusted, created_at, updated_at
              FROM registered_clients
              WHERE tenant_id = $1
              ORDER BY client_id",
@@ -120,7 +145,7 @@ impl RegisteredClientRepository {
     pub async fn get(&self, id: i32, tenant_id: i64) -> Result<RegisteredClient, RepositoryError> {
         let row = sqlx::query_as::<_, RegisteredClient>(
             "SELECT id, tenant_id, client_id, name,
-                    allowed_redirect_uris, created_at, updated_at
+                    allowed_redirect_uris, is_trusted, created_at, updated_at
              FROM registered_clients
              WHERE id = $1 AND tenant_id = $2",
         )
@@ -145,6 +170,7 @@ impl RegisteredClientRepository {
         client_id: &str,
         name: &str,
         allowed_redirect_uris: &[String],
+        is_trusted: bool,
     ) -> Result<RegisteredClient, RepositoryError> {
         validate_client_id(client_id)?;
         validate_name(name)?;
@@ -158,21 +184,22 @@ impl RegisteredClientRepository {
 
         let row = sqlx::query_as::<_, RegisteredClient>(
             "INSERT INTO registered_clients
-                 (tenant_id, client_id, name, allowed_redirect_uris)
-             VALUES ($1, $2, $3, $4)
+                 (tenant_id, client_id, name, allowed_redirect_uris, is_trusted)
+             VALUES ($1, $2, $3, $4, $5)
              RETURNING id, tenant_id, client_id, name,
-                       allowed_redirect_uris, created_at, updated_at",
+                       allowed_redirect_uris, is_trusted, created_at, updated_at",
         )
         .bind(tenant_id)
         .bind(client_id.trim())
         .bind(name.trim())
         .bind(&trimmed_uris)
+        .bind(is_trusted)
         .fetch_one(&self.pool)
         .await?;
         Ok(row)
     }
 
-    /// Update name and/or allowed_redirect_uris for a registered client.
+    /// Update name, allowed_redirect_uris, and/or is_trusted for a registered client.
     /// Tenant-scoped: returns NotFound when (id, tenant_id) does not match.
     ///
     /// Returns both the pre-update and post-update snapshots so callers (e.g.
@@ -187,6 +214,7 @@ impl RegisteredClientRepository {
         tenant_id: i64,
         name: Option<&str>,
         allowed_redirect_uris: Option<&[String]>,
+        is_trusted: Option<bool>,
     ) -> Result<RegisteredClientUpdate, RepositoryError> {
         if let Some(uris) = allowed_redirect_uris {
             validate_redirect_uri_list(uris)?;
@@ -208,7 +236,7 @@ impl RegisteredClientRepository {
 
         let before = sqlx::query_as::<_, RegisteredClient>(
             "SELECT id, tenant_id, client_id, name,
-                    allowed_redirect_uris, created_at, updated_at
+                    allowed_redirect_uris, is_trusted, created_at, updated_at
              FROM registered_clients
              WHERE id = $1 AND tenant_id = $2
              FOR UPDATE",
@@ -228,15 +256,17 @@ impl RegisteredClientRepository {
             "UPDATE registered_clients
              SET name = COALESCE($3, name),
                  allowed_redirect_uris = COALESCE($4, allowed_redirect_uris),
+                 is_trusted = COALESCE($5, is_trusted),
                  updated_at = NOW()
              WHERE id = $1 AND tenant_id = $2
              RETURNING id, tenant_id, client_id, name,
-                       allowed_redirect_uris, created_at, updated_at",
+                       allowed_redirect_uris, is_trusted, created_at, updated_at",
         )
         .bind(id)
         .bind(tenant_id)
         .bind(name.map(str::trim))
         .bind(trimmed_uris.as_deref())
+        .bind(is_trusted)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -257,7 +287,7 @@ impl RegisteredClientRepository {
             "DELETE FROM registered_clients
              WHERE id = $1 AND tenant_id = $2
              RETURNING id, tenant_id, client_id, name,
-                       allowed_redirect_uris, created_at, updated_at",
+                       allowed_redirect_uris, is_trusted, created_at, updated_at",
         )
         .bind(id)
         .bind(tenant_id)
@@ -353,9 +383,13 @@ fn matches_redirect_pattern(pattern: &str, uri: &str) -> bool {
         return false;
     }
 
-    // The wildcard segment must not contain '/' (prevents path traversal)
+    // The wildcard segment must stay within a single URL component and never
+    // terminate or rewrite the URL authority (prevents path traversal and
+    // host-escape attacks via '?', '#', '\\', '@', whitespace, or control chars).
     let matched_segment = &uri[prefix.len()..uri.len() - suffix.len()];
-    !matched_segment.contains('/')
+    !matched_segment
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#' | '\\' | '@') || c.is_whitespace() || c.is_control())
 }
 
 /// Public entry point that mirrors `matches_redirect_pattern`.
@@ -428,6 +462,49 @@ mod tests {
         assert!(!matches_redirect_pattern(
             "https://*.example.com/callback",
             "https://sub/domain.example.com/callback"
+        ));
+    }
+
+    #[test]
+    fn test_wildcard_rejects_authority_escape_characters() {
+        let subdomain = "https://*.openvine-app.pages.dev/callback";
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example?.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example#.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            r"https://evil.example\.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://user@evil.example.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example\t.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example\r\n.openvine-app.pages.dev/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            subdomain,
+            "https://evil.example .openvine-app.pages.dev/callback"
+        ));
+
+        let localhost_port = "https://localhost:*/callback";
+        assert!(!matches_redirect_pattern(
+            localhost_port,
+            "https://localhost:x@evil.example?/callback"
+        ));
+        assert!(!matches_redirect_pattern(
+            localhost_port,
+            "https://localhost:x@evil.example/callback"
         ));
     }
 

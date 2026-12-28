@@ -75,6 +75,9 @@ jobs:
       - name: Check deployment configuration
         run: bun run test:deploy-preflight
 
+      - name: Test Cloud Run auto-deploy guard script
+        run: bash tests/scripts/auto-deploy-cloudrun-test.sh
+
       - name: Install Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:

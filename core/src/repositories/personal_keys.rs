@@ -28,6 +28,19 @@ impl PersonalKeysRepository {
             .map_err(Into::into)
     }
 
+    /// Whether this service holds the secret key, as a personal or a team key in
+    /// any tenant.
+    pub async fn holds_key(&self, pubkey: &str) -> Result<bool, RepositoryError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM personal_keys WHERE user_pubkey = $1)
+                 OR EXISTS(SELECT 1 FROM stored_keys WHERE pubkey = $1)",
+        )
+        .bind(pubkey)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Find encrypted secret key with tenant isolation.
     /// Joins with users table to verify tenant membership.
     pub async fn find_encrypted_key_for_tenant(

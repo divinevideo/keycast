@@ -443,11 +443,15 @@ paths:
   /auth/login:
     post:
       summary: Login
-      description: Authenticate with email/password and receive a UCAN token valid for 24 hours.
+      description: |
+        Authenticate with email/password and receive a UCAN token valid for 24 hours.
+
+        Admins can instead send a NIP-98 event in an `Authorization: Nostr` header, without a body. This works only for keys this service does not hold.
       tags:
         - Authentication
       requestBody:
-        required: true
+        description: Required for email/password sign-in.
+        required: false
         content:
           application/json:
             schema:
@@ -461,6 +465,12 @@ paths:
                 $ref: '#/components/schemas/LoginResponse'
         '401':
           description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The NIP-98 key is not an admin, or this service holds it
           content:
             application/json:
               schema:
@@ -1099,7 +1109,7 @@ paths:
   /atproto/oauth/par:
     post:
       summary: Create an ATProto pushed authorization request
-      description: Requires an initial DPoP proof and returns a session `request_uri` plus a `DPoP-Nonce` header for the next token exchange. Confidential clients with `token_endpoint_auth_method=private_key_jwt` must also include `client_assertion_type` and `client_assertion`.
+      description: Requires an initial DPoP proof and returns a session `request_uri` plus a `DPoP-Nonce` header for the next token exchange. A client without a metadata document can only use a `redirect_uri` on its own `client_id` site, or on loopback when its `client_id` is loopback too. Confidential clients with `token_endpoint_auth_method=private_key_jwt` must also include `client_assertion_type` and `client_assertion`.
       tags:
         - Authentication
       parameters:
@@ -1168,6 +1178,79 @@ paths:
                     type: integer
         '400':
           description: Invalid PAR request or missing/invalid DPoP proof
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /atproto/oauth/authorize:
+    get:
+      summary: Show the approval page for a pushed ATProto request
+      description: Shows the signed-in person which app is asking and where they will go next. It never approves anything. Without a browser session it redirects to sign-in.
+      tags:
+        - Authentication
+      parameters:
+        - in: query
+          name: request_uri
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Approval page
+          content:
+            text/html:
+              schema:
+                type: string
+        '303':
+          description: Redirect to sign-in
+        '400':
+          description: Unknown, expired or already answered request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The credential cannot approve apps, or the account link is not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      summary: Answer a pushed ATProto request
+      description: Used by the approval page. The `Origin` header must be this service. Each request can be answered once.
+      tags:
+        - Authentication
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required:
+                - request_uri
+                - account
+                - decision
+              properties:
+                request_uri:
+                  type: string
+                account:
+                  type: string
+                  description: Public key of the account the page showed
+                decision:
+                  type: string
+                  enum: [approve, deny]
+      responses:
+        '303':
+          description: Redirect to the app with `code` or with `error=access_denied`, or to sign-in without a browser session
+        '400':
+          description: Unknown, expired or already answered request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Not sent from the approval page, the signed-in account changed, or the account link is not ready
           content:
             application/json:
               schema:

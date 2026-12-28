@@ -19,7 +19,7 @@ The import flow:
 
 **Option 1: Web UI**
 1. Go to https://login.divine.video/admin
-2. Click "NIP-07 Admin Login" and sign with your browser extension
+2. Sign in with your Divine account. If Divine does not hold your key, click "NIP-07 Admin Login" and sign with your browser extension
 3. Click "Generate Admin Token"
 4. Copy the token (valid for 30 days)
 

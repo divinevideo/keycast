@@ -33,9 +33,9 @@ use keycast_core::metrics::METRICS;
 use keycast_core::password_policy::{validate_new_password, PasswordPolicyError};
 use keycast_core::repositories::{
     AccountStatusWithMinorRow, AuthEventRepository, CreateOAuthAuthorizationParams,
-    MaterializePendingRegistrationOutcome, OAuthAuthorizationRepository, OAuthCodeData,
-    OAuthCodeRepository, PersonalKeysRepository, PolicyRepository, SupportAdminRepository,
-    UserRepository, VerifiedMinorRow,
+    EmailMarketingConsent, KeyEgressPolicyRow, MaterializePendingRegistrationOutcome,
+    OAuthAuthorizationRepository, OAuthCodeData, OAuthCodeRepository, PersonalKeysRepository,
+    PolicyRepository, RecordEmailMarketingConsentOutcome, SupportAdminRepository, UserRepository,
 };
 use keycast_core::secret_pool::SecretPoolError;
 use keycast_core::traits::CustomPermission;
@@ -79,7 +79,7 @@ pub(crate) const EMAIL_NOT_VERIFIED_MESSAGE: &str =
     "Please verify your email address before continuing. Check your inbox for the verification link.";
 /// Uniform refusal for raw-key egress denied by policy. The message deliberately
 /// does not say *why*, and the code is deliberately the same for every reason, so
-/// neither discloses account state (see `refuse_key_egress_for_verified_minor`).
+/// neither discloses account state (see `refuse_key_egress_by_policy`).
 pub(crate) const PASSWORD_NOT_SET_CODE: &str = "PASSWORD_NOT_SET";
 pub(crate) const PASSWORD_NOT_SET_MESSAGE: &str =
     "This account doesn't have a password yet. Sign in with your provider and start password setup in Account & Security, then follow the link in your email.";
@@ -469,6 +469,24 @@ pub struct AccountStatusResponse {
     pub verified_minor: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_minor_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// True when raw-key egress (`POST /user/export-key` and `POST /user/change-key`)
+    /// is disabled by policy (protected minor or recovered Vine account).
+    pub key_egress_blocked: bool,
+    /// Tri-state email marketing consent (`never_asked`, `declined`, or `opted_in`).
+    pub email_marketing_consent: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecordEmailMarketingConsentRequest {
+    pub marketing_consent: bool,
+    #[serde(default)]
+    pub app_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RecordEmailMarketingConsentResponse {
+    pub consent: String,
+    pub recorded: bool,
 }
 
 impl AccountStatusResponse {
@@ -487,6 +505,8 @@ impl AccountStatusResponse {
             suspended_reason,
             verified_minor,
             verified_minor_at,
+            is_recovered_vine,
+            email_marketing_consent,
         } = row;
         let active = status.is_active();
         AccountStatusResponse {
@@ -502,6 +522,8 @@ impl AccountStatusResponse {
             suspended_reason: if active { None } else { suspended_reason },
             verified_minor,
             verified_minor_at,
+            key_egress_blocked: verified_minor || is_recovered_vine,
+            email_marketing_consent,
         }
     }
 }
@@ -909,10 +931,9 @@ pub(crate) async fn extract_user_from_token(
 
 /// Extract the user from a UCAN that may manage the account's authorizations.
 ///
-/// An OAuth access token (server-signed, with a `bunker_pubkey` fact) acts for one
-/// authorization and its policy, so it cannot create, list, revoke, or disconnect the
-/// account's authorizations unless that authorization is first-party. User-signed
-/// sessions and server-signed sessions without a `bunker_pubkey` fact are accepted.
+/// An app's access token cannot create, list, revoke, or disconnect the account's
+/// authorizations unless its own authorization is first-party. See
+/// [`crate::ucan_auth::is_third_party_access_token`].
 pub(crate) async fn extract_user_for_authorization_management(
     headers: &HeaderMap,
     tenant_id: i64,
@@ -928,22 +949,12 @@ pub(crate) async fn extract_user_for_authorization_management(
         .or_else(|| extract_ucan_from_cookie(headers).map(|token| format!("Bearer {}", token)))
         .ok_or(AuthError::MissingToken)?;
 
-    let (user_pubkey, redirect_origin, bunker_pubkey, ucan) =
+    let (user_pubkey, redirect_origin, _bunker_pubkey, ucan) =
         crate::ucan_auth::validate_ucan_token(&auth_header, tenant_id)
             .await
             .map_err(|_| AuthError::InvalidToken)?;
 
-    let issuer = crate::ucan_auth::did_to_nostr_pubkey(ucan.issuer())
-        .map_err(|_| AuthError::InvalidToken)?
-        .to_hex();
-    let is_user_signed = issuer == user_pubkey;
-    let is_first_party = ucan
-        .facts()
-        .iter()
-        .find_map(|fact| fact.get("first_party").and_then(|value| value.as_bool()))
-        .unwrap_or(false);
-
-    if bunker_pubkey.is_some() && !is_user_signed && !is_first_party {
+    if crate::ucan_auth::is_third_party_access_token(&ucan) {
         tracing::warn!(
             event = "authorization_management_denied",
             tenant_id = tenant_id,
@@ -957,6 +968,19 @@ pub(crate) async fn extract_user_for_authorization_management(
     }
 
     Ok(user_pubkey)
+}
+
+/// The person signed in to this browser, from the session cookie.
+///
+/// Returns `None` when there is no valid session. An app's access token is not a session,
+/// so it cannot approve another app on the person's behalf.
+pub(crate) async fn browser_session_user(headers: &HeaderMap, tenant_id: i64) -> Option<String> {
+    let token = extract_ucan_from_cookie(headers)?;
+    let (user_pubkey, _, _, ucan) =
+        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
+            .await
+            .ok()?;
+    (!crate::ucan_auth::is_third_party_access_token(&ucan)).then_some(user_pubkey)
 }
 
 /// Extract user public key, redirect_origin, and bunker_pubkey from UCAN token in Authorization header or cookie
@@ -1030,19 +1054,15 @@ fn get_server_keys() -> Result<Keys, AuthError> {
 
 /// Build the expected URL from request parts for NIP-98 validation
 fn build_expected_url(headers: &HeaderMap, path: &str) -> Result<String, AuthError> {
-    // Try to get host from headers (multiple options for proxy compatibility)
-    // Cloud Run uses x-forwarded-host, nginx uses host, HTTP/2 uses :authority
-    let host_from_headers = headers
-        .get("x-forwarded-host")
-        .or_else(|| headers.get("host"))
-        .or_else(|| headers.get(":authority"))
-        .and_then(|v| v.to_str().ok());
+    // Use the header that selects the tenant, so both agree on the site.
+    let host_from_headers = headers.get("host").and_then(|v| v.to_str().ok());
 
     // Fall back to APP_URL env var if no host header (common in Cloud Run)
     if let Some(host) = host_from_headers {
         let proto = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
+            .filter(|proto| matches!(*proto, "http" | "https"))
             .unwrap_or_else(|| {
                 if host.contains(":443") || !host.contains(":") {
                     "https"
@@ -1112,6 +1132,24 @@ async fn nostr_auth_login(
             "Pubkey not authorized for admin access".to_string(),
         ));
     };
+
+    // Extension sign-in is for keys people hold themselves. When we keep the key,
+    // the person signs in with their account, which gives them the same role.
+    if PersonalKeysRepository::new(pool.clone())
+        .holds_key(&pubkey_hex)
+        .await?
+    {
+        tracing::warn!(
+            event = "nip98_login_hosted_key_denied",
+            tenant_id,
+            pubkey = %pubkey_hex,
+            "NIP-98 login denied for a key held by this service"
+        );
+        return Err(AuthError::Forbidden(
+            "Sign in with your Divine account. Extension sign-in only works for keys Divine does not hold."
+                .to_string(),
+        ));
+    }
 
     // Get redirect_origin from headers (required for UCAN)
     let redirect_origin = extract_origin_from_headers(headers)?;
@@ -3541,6 +3579,54 @@ pub async fn get_account_status(
     }
 }
 
+/// Record the authenticated user's initial email marketing consent decision (`opted_in` or
+/// `declined`). Restricted to first-party app or browser sessions (never third-party OAuth apps)
+/// and strictly one-time: rows already answered remain untouched.
+pub async fn record_email_marketing_consent(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Json(req): Json<RecordEmailMarketingConsentRequest>,
+) -> Result<Json<RecordEmailMarketingConsentResponse>, AuthError> {
+    let tenant_id = tenant.0.id;
+    let user_pubkey = extract_user_for_authorization_management(&headers, tenant_id).await?;
+    let consent = EmailMarketingConsent::from(Some(req.marketing_consent));
+    let app_version = req
+        .app_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.chars().take(64).collect::<String>());
+
+    let user_repo = UserRepository::new(pool);
+    match user_repo
+        .record_email_marketing_consent(
+            &user_pubkey,
+            tenant_id,
+            consent,
+            "mobile_post_signup",
+            app_version.as_deref(),
+        )
+        .await?
+    {
+        RecordEmailMarketingConsentOutcome::Recorded(saved) => {
+            Ok(Json(RecordEmailMarketingConsentResponse {
+                consent: saved.as_str().to_string(),
+                recorded: true,
+            }))
+        }
+        RecordEmailMarketingConsentOutcome::AlreadyRecorded(existing) => {
+            Ok(Json(RecordEmailMarketingConsentResponse {
+                consent: existing.as_str().to_string(),
+                recorded: false,
+            }))
+        }
+        RecordEmailMarketingConsentOutcome::NotEligible => Err(AuthError::BadRequest(
+            "Email marketing consent requires a verified email on the account".to_string(),
+        )),
+    }
+}
+
 /// Update username (for NIP-05) - the only profile data we store server-side
 /// Client should publish kind 0 profile events to relays via bunker URL
 /// Also syncs username to divine-name-server for NIP-05 on divine.video
@@ -5219,44 +5305,70 @@ pub struct ChangeKeyResponse {
     pub message: String,
 }
 
-/// Refuse a raw-key egress operation (export-key / change-key) for a
-/// `verified_minor` account (support-trust-safety#188).
+/// Refuse a raw-key egress operation (`POST /user/export-key` / `POST /user/change-key`)
+/// for accounts whose Nostr private key must remain under Keycast custody:
 ///
-/// This is the server-side complement to the app-side affordance removal
-/// (#182): Keycast holds the key for a custodial minor, so an ungated
-/// export/change-key over the headless API would let the minor extract or swap
-/// their key with just their password and bypass every other guardrail. Called
-/// at the top of the handler, before the password check and before any key
+/// 1. `verified_minor` accounts (support-trust-safety#188), where raw-key egress
+///    would bypass minor guardrails.
+/// 2. Recovered Vine accounts (`users.vine_id IS NOT NULL`), so an erroneously
+///    claimed or disputed Vine account can never have its `nsec` permanently
+///    extracted or its `personal_keys` row destroyed via `change-key`.
+///
+/// Called at the top of the handler, before the password check and before any key
 /// material is touched, so the least code runs between authentication and the
-/// refusal. The block lifts automatically when `verified_minor` is cleared
-/// (age-up / revocation) — the same flag that drives the DM gate.
+/// refusal.
 ///
-/// Fail closed: only an explicit non-minor status proceeds; `verified_minor` OR
-/// an unresolvable account (no row) is refused. The uniform policy-denial
-/// message leaks no account state; the specific reason is logged server-side.
-async fn refuse_key_egress_for_verified_minor(
+/// Fail closed: only an explicit non-minor, non-recovered-Vine row proceeds; any
+/// policy match OR an unresolvable account (no row) is refused with the uniform
+/// policy-denial message, while the specific reason is logged server-side.
+async fn refuse_key_egress_by_policy(
     user_repo: &UserRepository,
     tenant_id: i64,
     user_pubkey: &str,
     operation: &str,
 ) -> Result<(), AuthError> {
-    let is_non_minor = matches!(
-        user_repo.get_verified_minor(user_pubkey, tenant_id).await?,
-        Some(VerifiedMinorRow {
+    match user_repo
+        .get_key_egress_policy(user_pubkey, tenant_id)
+        .await?
+    {
+        Some(KeyEgressPolicyRow {
             verified_minor: false,
+            is_recovered_vine: false,
+        }) => Ok(()),
+        Some(KeyEgressPolicyRow {
+            verified_minor: true,
             ..
-        })
-    );
-    if !is_non_minor {
-        tracing::warn!(
-            event = "minor_key_egress_denied",
-            user_pubkey = %user_pubkey,
-            operation = %operation,
-            "verified_minor raw-key egress refused"
-        );
-        return Err(AuthError::KeyEgressDenied);
+        }) => {
+            tracing::warn!(
+                event = "minor_key_egress_denied",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "verified_minor raw-key egress refused"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
+        Some(KeyEgressPolicyRow {
+            is_recovered_vine: true,
+            ..
+        }) => {
+            tracing::warn!(
+                event = "vine_key_egress_denied",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "recovered Vine account raw-key egress refused"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
+        None => {
+            tracing::warn!(
+                event = "key_egress_denied_missing_user",
+                user_pubkey = %user_pubkey,
+                operation = %operation,
+                "raw-key egress refused for unresolvable user row"
+            );
+            Err(AuthError::KeyEgressDenied)
+        }
     }
-    Ok(())
 }
 
 /// Build an auth event for one raw-key egress outcome.
@@ -5481,7 +5593,7 @@ async fn enforce_key_egress_policy(
     endpoint: &'static str,
     operation: &str,
 ) -> Result<(), AuthError> {
-    match refuse_key_egress_for_verified_minor(user_repo, tenant_id, user_pubkey, operation).await {
+    match refuse_key_egress_by_policy(user_repo, tenant_id, user_pubkey, operation).await {
         Ok(()) => Ok(()),
         Err(AuthError::KeyEgressDenied) => {
             record_key_egress_event(
@@ -6382,11 +6494,15 @@ mod tests {
                 suspended_reason: None,
                 verified_minor: true,
                 verified_minor_at: Some(chrono::Utc::now()),
+                is_recovered_vine: false,
+                email_marketing_consent: "never_asked".to_string(),
             },
         );
         // verified_minor surfaces even though the account is active (not gated).
         assert!(resp.verified_minor);
         assert!(resp.verified_minor_at.is_some());
+        assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "never_asked");
         assert!(resp.account_status.is_none());
         assert!(resp.suspended_reason.is_none());
         assert_eq!(resp.email, "a@b.com");
@@ -6405,15 +6521,60 @@ mod tests {
                 suspended_reason: Some("reason".to_string()),
                 verified_minor: true,
                 verified_minor_at: None,
+                is_recovered_vine: false,
+                email_marketing_consent: "declined".to_string(),
             },
         );
         // Regression guard: verified_minor stays true when suspended, while
         // account_status / suspended_reason now populate.
         assert!(resp.verified_minor);
+        assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "declined");
         assert_eq!(resp.account_status.as_deref(), Some("suspended"));
         assert_eq!(resp.suspended_reason.as_deref(), Some("reason"));
         assert_eq!(resp.email, ""); // None -> default
         assert!(!resp.email_verified);
+    }
+
+    #[test]
+    fn account_status_recovered_vine_marks_key_egress_blocked() {
+        let resp = AccountStatusResponse::from_account_row(
+            "pk".to_string(),
+            AccountStatusWithMinorRow {
+                email: Some("creator@example.com".to_string()),
+                email_verified: Some(true),
+                has_password: true,
+                status: keycast_core::types::user::UserStatus::Active,
+                suspended_reason: None,
+                verified_minor: false,
+                verified_minor_at: None,
+                is_recovered_vine: true,
+                email_marketing_consent: "opted_in".to_string(),
+            },
+        );
+        assert!(!resp.verified_minor);
+        assert!(resp.key_egress_blocked);
+        assert_eq!(resp.email_marketing_consent, "opted_in");
+    }
+
+    #[test]
+    fn account_status_regular_user_allows_key_egress() {
+        let resp = AccountStatusResponse::from_account_row(
+            "pk".to_string(),
+            AccountStatusWithMinorRow {
+                email: Some("user@example.com".to_string()),
+                email_verified: Some(true),
+                has_password: true,
+                status: keycast_core::types::user::UserStatus::Active,
+                suspended_reason: None,
+                verified_minor: false,
+                verified_minor_at: None,
+                is_recovered_vine: false,
+                email_marketing_consent: "never_asked".to_string(),
+            },
+        );
+        assert!(!resp.verified_minor);
+        assert!(!resp.key_egress_blocked);
     }
 
     #[test]

@@ -185,7 +185,7 @@ user_authorizations
 ```
 permissions (global templates)
   ├─ identifier (e.g., "allowed_kinds_social_messaging")
-  └─ config (JSON: {"allowed_kinds": [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011]})
+  └─ config (JSON: {"allowed_kinds": [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011, 1111]})
 
 policies (per-tenant)
   ├─ name (e.g., "Standard Social (Default)")
@@ -207,10 +207,10 @@ policy_permissions (many-to-many)
    - Allows only if every linked permission allows the event
 
 **Example:**
-- Permission: `allowed_kinds_social_messaging` = [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011]
+- Permission: `allowed_kinds_social_messaging` = [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011, 1111]
 - Policy: "Standard Social" links to that one permission
 - Authorization has policy_id = Standard Social
-- Can sign those kinds, including 10011 (linked accounts)
+- Can sign those kinds, including 10011 (linked accounts) and 1111 (NIP-22 comments)
 - Cannot sign kind 5 (deletions) ❌
 
 ---
@@ -508,7 +508,7 @@ signing_activity (audit log)
 ```json
 {
   "Standard Social": [
-    {"allowed_kinds": [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011]}
+    {"allowed_kinds": [0, 1, 3, 4, 7, 44, 1059, 9735, 22242, 10011, 1111]}
   ]
 }
 ```

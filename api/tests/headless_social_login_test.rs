@@ -47,7 +47,8 @@ use keycast_api::{
 use keycast_core::{
     encryption::{KeyManager, KeyManagerError},
     repositories::{
-        CreateSocialAccountOutcome, NewSocialAccount, UserIdentityRepository, UserRepository,
+        CreateSocialAccountOutcome, EmailMarketingConsent, NewSocialAccount,
+        UserIdentityRepository, UserRepository,
     },
     secret_pool::SecretPool,
     social_login::SocialProvider,
@@ -1092,6 +1093,9 @@ async fn an_account_confirmed_meanwhile_keeps_its_email_and_is_linked() {
             provider: SocialProvider::Google,
             subject: &unique("google-sub"),
             mailbox_proved: false,
+            email_marketing_consent: EmailMarketingConsent::NeverAsked,
+            email_marketing_consent_source: None,
+            email_marketing_consent_app_version: None,
         })
         .await
         .expect("create account");
@@ -2195,4 +2199,88 @@ async fn login_page_links_like_the_app_and_refuses_what_the_app_refuses() {
     assert_eq!(refused.status, StatusCode::CONFLICT, "{}", refused.body);
     assert_eq!(refused.json()["code"], "MAILBOX_CODE_SENT");
     assert!(refused.cookie("keycast_session").is_none());
+}
+
+#[tokio::test]
+async fn headless_social_login_and_post_signup_record_email_marketing_consent_once() {
+    use keycast_core::repositories::RecordEmailMarketingConsentOutcome;
+
+    let ctx = context().await;
+
+    // 1. Direct social sign-up with explicit marketing_consent = true records opted_in.
+    let email1 = gmail();
+    let sub1 = unique("google-consent-sub");
+    let nonce1 = unique("nonce");
+    let token1 = TokenSpec::google(&sub1, &email1, &nonce1).sign();
+    let mut req1 = request("google", &token1, &nonce1);
+    req1["marketing_consent"] = serde_json::json!(true);
+    req1["app_version"] = serde_json::json!("1.0.42");
+    let (status1, body1) = ctx.post(req1).await;
+    assert_eq!(status1, StatusCode::OK, "{body1}");
+    assert_eq!(body1["created"], true);
+    let pk1 = body1["pubkey"].as_str().unwrap().to_string();
+    ctx.track(&pk1);
+
+    let row1: (
+        String,
+        Option<chrono::DateTime<chrono::Utc>>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT email_marketing_consent, email_marketing_consent_at,
+                    email_marketing_consent_source, email_marketing_consent_app_version
+             FROM users WHERE pubkey = $1",
+    )
+    .bind(&pk1)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row1.0, "opted_in");
+    assert!(row1.1.is_some());
+    assert_eq!(row1.2.as_deref(), Some("mobile_social_signup"));
+    assert_eq!(row1.3.as_deref(), Some("1.0.42"));
+
+    // 2. One-tap social sign-up without marketing_consent stays never_asked until answered once.
+    let email2 = gmail();
+    let sub2 = unique("google-post-sub");
+    let nonce2 = unique("nonce");
+    let token2 = TokenSpec::google(&sub2, &email2, &nonce2).sign();
+    let (status2, body2) = ctx.post(request("google", &token2, &nonce2)).await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    let pk2 = body2["pubkey"].as_str().unwrap().to_string();
+    ctx.track(&pk2);
+
+    let user_repo = UserRepository::new(ctx.pool.clone());
+    let first = user_repo
+        .record_email_marketing_consent(
+            &pk2,
+            1,
+            EmailMarketingConsent::OptedIn,
+            "mobile_post_signup",
+            Some("1.0.42"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first,
+        RecordEmailMarketingConsentOutcome::Recorded(EmailMarketingConsent::OptedIn)
+    );
+
+    // Second write cannot overwrite the recorded consent answer.
+    let second = user_repo
+        .record_email_marketing_consent(
+            &pk2,
+            1,
+            EmailMarketingConsent::Declined,
+            "mobile_post_signup",
+            Some("1.0.42"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second,
+        RecordEmailMarketingConsentOutcome::AlreadyRecorded(EmailMarketingConsent::OptedIn)
+    );
+
+    ctx.cleanup().await;
 }

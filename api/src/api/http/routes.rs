@@ -112,6 +112,11 @@ pub fn api_routes(
         .route("/auth/login", post(auth::login))
         .route("/oauth/login", post(oauth::oauth_login))
         .route("/oauth/register", post(oauth::oauth_register))
+        .route("/oauth/tiktok", get(super::tiktok::manage))
+        .route("/oauth/tiktok/status", get(super::tiktok::status))
+        .route("/oauth/tiktok/start", post(super::tiktok::start))
+        .route("/oauth/tiktok/callback", get(super::tiktok::callback))
+        .route("/oauth/tiktok/confirm", post(super::tiktok::confirm))
         .route("/oauth/social-login", post(social_login::web_social_login))
         .layer(axum::Extension(email_delivery.clone()))
         .layer(axum::Extension(social_providers.clone()))
@@ -171,7 +176,10 @@ pub fn api_routes(
 
     let atproto_oauth_routes = Router::new()
         .route("/atproto/oauth/par", post(atproto_oauth::par))
-        .route("/atproto/oauth/authorize", get(atproto_oauth::authorize))
+        .route(
+            "/atproto/oauth/authorize",
+            get(atproto_oauth::authorize).post(atproto_oauth::authorize_decision),
+        )
         .route("/atproto/oauth/token", post(atproto_oauth::token))
         .layer(public_cors.clone())
         .with_state(pool.clone());
@@ -214,6 +222,10 @@ pub fn api_routes(
         .route("/user/bunker", get(auth::get_bunker_url))
         .route("/user/pubkey", get(auth::get_pubkey))
         .route("/user/account", get(auth::get_account_status))
+        .route(
+            "/user/email-marketing-consent",
+            post(auth::record_email_marketing_consent),
+        )
         .route("/user/profile", get(auth::get_profile))
         .route("/user/atproto/status", get(atproto::atproto_status))
         .route("/user/sessions", get(auth::list_sessions))
@@ -345,6 +357,7 @@ pub fn api_routes(
             "/admin/claim-tokens/invalidate",
             post(admin::invalidate_claim_token),
         )
+        .route("/admin/claim-tokens/reset", post(admin::reset_vine_claim))
         .route(
             "/admin/claim-tokens/stats",
             get(admin::get_claim_token_stats),
@@ -374,12 +387,17 @@ pub fn api_routes(
         .layer(auth_cors.clone())
         .with_state(auth_state.clone());
 
-    // Service-authenticated admin routes (for relay-manager, COOP)
-    // Uses service-scoped Bearer auth, not UCAN. Account deletion has its own token.
+    // Service-authenticated admin routes (for relay-manager, COOP, quest service)
+    // Uses service-scoped Bearer auth, not UCAN. Account deletion and minor-status
+    // read each use their own dedicated token.
     let service_admin_routes = Router::new()
         .route(
             "/admin/users/:pubkey/status",
             get(admin::get_user_status_admin).put(admin::set_user_status_admin),
+        )
+        .route(
+            "/admin/users/:pubkey/minor-status",
+            get(admin::get_user_minor_status_admin),
         )
         .route(
             "/admin/users/:pubkey/verified-minor",

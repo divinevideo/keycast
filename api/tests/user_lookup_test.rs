@@ -163,6 +163,7 @@ async fn lookup_surfaces_verified_minor() {
         AuthConfig::full_admin().into_auth(),
         Query(UserLookupQuery {
             q: username.clone(),
+            exact: false,
         }),
     )
     .await
@@ -209,6 +210,7 @@ async fn lookup_surfaces_suspended_status_and_reason() {
         AuthConfig::full_admin().into_auth(),
         Query(UserLookupQuery {
             q: username.clone(),
+            exact: false,
         }),
     )
     .await
@@ -251,7 +253,10 @@ async fn lookup_suggestions_carry_verified_minor() {
         create_test_tenant(),
         State(create_test_auth_state(pool.clone())),
         AuthConfig::full_admin().into_auth(),
-        Query(UserLookupQuery { q: typo }),
+        Query(UserLookupQuery {
+            q: typo,
+            exact: false,
+        }),
     )
     .await
     .expect("full admin lookup should succeed")
@@ -323,7 +328,10 @@ async fn lookup_returns_literal_and_fuzzy_email_matches_together() {
         create_test_tenant(),
         State(create_test_auth_state(pool.clone())),
         AuthConfig::full_admin().into_auth(),
-        Query(UserLookupQuery { q: query }),
+        Query(UserLookupQuery {
+            q: query,
+            exact: false,
+        }),
     )
     .await
     .expect("full admin lookup should return mixed match tiers")
@@ -397,6 +405,7 @@ async fn lookup_keeps_identity_matches_authoritative_and_first() {
             AuthConfig::full_admin().into_auth(),
             Query(UserLookupQuery {
                 q: query.to_string(),
+                exact: false,
             }),
         )
         .await
@@ -456,7 +465,10 @@ async fn support_admin_lookup_remains_tenant_scoped() {
         create_test_tenant(),
         State(create_test_auth_state(pool.clone())),
         AuthConfig::support_admin().into_auth(),
-        Query(UserLookupQuery { q: query }),
+        Query(UserLookupQuery {
+            q: query,
+            exact: false,
+        }),
     )
     .await
     .expect("support admin lookup should succeed")
@@ -488,6 +500,7 @@ async fn lookup_rejects_non_admin() {
         AuthConfig::non_admin().into_auth(),
         Query(UserLookupQuery {
             q: "anyone".to_string(),
+            exact: false,
         }),
     )
     .await;
@@ -559,6 +572,7 @@ async fn lookup_by_username(
         AuthConfig::support_admin().into_auth(),
         Query(UserLookupQuery {
             q: username.to_string(),
+            exact: false,
         }),
     )
     .await
@@ -672,4 +686,66 @@ async fn lookup_last_active_is_absent_when_nothing_was_ever_signed() {
     assert_eq!(user.active_sessions, 1);
 
     cleanup_user(&pool, &pubkey).await;
+}
+
+#[tokio::test]
+async fn lookup_exact_skips_partial_email_and_fuzzy_suggestions() {
+    let pool = common::setup_test_db().await;
+    let suffix = Uuid::new_v4().simple().to_string();
+    let exact_pubkey = Keys::generate().public_key().to_hex();
+    let partial_pubkey = Keys::generate().public_key().to_hex();
+    let email = format!("exact-handler-{suffix}@lookup.test");
+
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, email, email_verified, created_at, updated_at)
+         VALUES ($1, $2, $3, TRUE, NOW(), NOW()),
+                ($4, $2, $5, TRUE, NOW(), NOW())",
+    )
+    .bind(&exact_pubkey)
+    .bind(TENANT_ID)
+    .bind(&email)
+    .bind(&partial_pubkey)
+    .bind(format!("prefix-{email}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let exact_resp = get_user_lookup(
+        create_test_tenant(),
+        State(create_test_auth_state(pool.clone())),
+        AuthConfig::support_admin().into_auth(),
+        Query(UserLookupQuery {
+            q: email.clone(),
+            exact: true,
+        }),
+    )
+    .await
+    .expect("exact lookup should succeed")
+    .0;
+
+    assert_eq!(exact_resp.results.len(), 1);
+    assert_eq!(exact_resp.results[0].pubkey, exact_pubkey);
+    assert!(exact_resp.authoritative_match);
+    assert!(exact_resp.suggestions.is_empty());
+
+    let typo = format!("exact-handler-{suffix}@lookup.tesz");
+    let miss_resp = get_user_lookup(
+        create_test_tenant(),
+        State(create_test_auth_state(pool.clone())),
+        AuthConfig::support_admin().into_auth(),
+        Query(UserLookupQuery {
+            q: typo,
+            exact: true,
+        }),
+    )
+    .await
+    .expect("exact lookup miss should succeed")
+    .0;
+
+    assert!(miss_resp.results.is_empty());
+    assert!(miss_resp.suggestions.is_empty());
+    assert!(!miss_resp.authoritative_match);
+
+    cleanup_user(&pool, &exact_pubkey).await;
+    cleanup_user(&pool, &partial_pubkey).await;
 }

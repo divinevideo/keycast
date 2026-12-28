@@ -51,7 +51,7 @@ Team keys are encrypted at rest with AES-256-GCM. Production deployments use GCP
 ### Creating a Team
 
 1. Access the web admin at your Keycast instance
-2. Sign in with an allowed pubkey (via NIP-07 extension or bunker URL)
+2. Sign in with your account. If Keycast does not hold your key, sign in with an allowed pubkey through a NIP-07 extension
 3. Create a new team
 4. Add team members by their Nostr pubkey
 

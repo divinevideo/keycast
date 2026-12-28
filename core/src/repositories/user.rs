@@ -398,8 +398,8 @@ pub struct AccountStatusRow {
     pub suspended_reason: Option<String>,
 }
 
-/// `AccountStatusRow` plus the approved-minor flag/timestamp for
-/// `get_account_status_with_minor` (backs `GET /user/account`).
+/// `AccountStatusRow` plus the approved-minor flag/timestamp and recovered-Vine
+/// marker for `get_account_status_with_minor` (backs `GET /user/account`).
 #[derive(Debug, FromRow)]
 pub struct AccountStatusWithMinorRow {
     pub email: Option<String>,
@@ -409,6 +409,19 @@ pub struct AccountStatusWithMinorRow {
     pub suspended_reason: Option<String>,
     pub verified_minor: bool,
     pub verified_minor_at: Option<DateTime<Utc>>,
+    pub is_recovered_vine: bool,
+    pub email_marketing_consent: String,
+}
+
+/// Outcome of [`UserRepository::record_email_marketing_consent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordEmailMarketingConsentOutcome {
+    /// Transitioned `never_asked` -> `opted_in` or `declined`.
+    Recorded(super::email_marketing::EmailMarketingConsent),
+    /// Consent had already been recorded earlier (`opted_in` or `declined`); row left untouched.
+    AlreadyRecorded(super::email_marketing::EmailMarketingConsent),
+    /// User does not exist, lacks a verified email, or supplied `NeverAsked`.
+    NotEligible,
 }
 
 /// Verified-minor flag + timestamp for `get_verified_minor`.
@@ -416,6 +429,14 @@ pub struct AccountStatusWithMinorRow {
 pub struct VerifiedMinorRow {
     pub verified_minor: bool,
     pub verified_minor_at: Option<DateTime<Utc>>,
+}
+
+/// Raw-key egress policy flags checked before `POST /user/export-key` and
+/// `POST /user/change-key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, FromRow)]
+pub struct KeyEgressPolicyRow {
+    pub verified_minor: bool,
+    pub is_recovered_vine: bool,
 }
 
 /// Outcome of [`UserRepository::set_verified_minor`].
@@ -1573,7 +1594,9 @@ impl UserRepository {
     ) -> Result<Option<AccountStatusWithMinorRow>, RepositoryError> {
         sqlx::query_as(
             "SELECT email, email_verified, password_hash IS NOT NULL AS has_password, \
-                    status, suspended_reason, verified_minor, verified_minor_at \
+                    status, suspended_reason, verified_minor, verified_minor_at, \
+                    (vine_id IS NOT NULL) AS is_recovered_vine, \
+                    email_marketing_consent \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
         .bind(pubkey)
@@ -1581,6 +1604,77 @@ impl UserRepository {
         .fetch_optional(&self.pool)
         .await
         .map_err(Into::into)
+    }
+
+    /// Record an account owner's initial email marketing consent decision (`opted_in` or
+    /// `declined`). Strictly one-time: only transitions rows currently in `never_asked` with a
+    /// verified email, so prior answers and unsubscribes are never overwritten.
+    pub async fn record_email_marketing_consent(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+        consent: super::email_marketing::EmailMarketingConsent,
+        source: &str,
+        app_version: Option<&str>,
+    ) -> Result<RecordEmailMarketingConsentOutcome, RepositoryError> {
+        use super::email_marketing::EmailMarketingConsent;
+
+        if matches!(consent, EmailMarketingConsent::NeverAsked) {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        }
+
+        let now = Utc::now();
+        let updated: Option<(String,)> = sqlx::query_as(
+            "UPDATE users
+             SET email_marketing_consent = $1,
+                 email_marketing_consent_at = $2,
+                 email_marketing_consent_source = $3,
+                 email_marketing_consent_app_version = $4,
+                 updated_at = $2
+             WHERE pubkey = $5
+               AND tenant_id = $6
+               AND email IS NOT NULL
+               AND email_verified = true
+               AND email_marketing_consent = 'never_asked'
+             RETURNING email_marketing_consent",
+        )
+        .bind(consent.as_str())
+        .bind(now)
+        .bind(source)
+        .bind(app_version)
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        if updated.is_some() {
+            return Ok(RecordEmailMarketingConsentOutcome::Recorded(consent));
+        }
+
+        let existing: Option<(Option<String>, Option<bool>, String)> = sqlx::query_as(
+            "SELECT email, email_verified, email_marketing_consent
+             FROM users
+             WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let Some((email, email_verified, current_raw)) = existing else {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        };
+        if email.is_none() || email_verified != Some(true) {
+            return Ok(RecordEmailMarketingConsentOutcome::NotEligible);
+        }
+        let current =
+            EmailMarketingConsent::from_db(&current_raw).map_err(RepositoryError::Integrity)?;
+        match current {
+            EmailMarketingConsent::NeverAsked => {
+                Ok(RecordEmailMarketingConsentOutcome::NotEligible)
+            }
+            already => Ok(RecordEmailMarketingConsentOutcome::AlreadyRecorded(already)),
+        }
     }
 
     /// Get user's account status fields for admin queries.
@@ -2538,6 +2632,24 @@ impl UserRepository {
         .map_err(Into::into)
     }
 
+    /// Fetch the raw-key egress policy flags for a user (`verified_minor` and
+    /// whether the account is a preloaded/recovered Vine account).
+    pub async fn get_key_egress_policy(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+    ) -> Result<Option<KeyEgressPolicyRow>, RepositoryError> {
+        sqlx::query_as(
+            "SELECT verified_minor, (vine_id IS NOT NULL) AS is_recovered_vine \
+             FROM users WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Clear the verified_minor designation (age-up or revocation).
     /// Idempotent: clearing an already-cleared or never-minor account succeeds.
     /// Returns NotFound only when the user does not exist. Touches only the two
@@ -2947,9 +3059,10 @@ impl UserRepository {
         // replay of the same link fails the `confirmation_token = $1` match
         // on its own. This conjunct only matters for some future path that
         // marks a token used without also nulling `confirmation_token`.
-        let consumed: Option<(String, String, String)> = sqlx::query_as(
+        let consumed: Option<(String, String, String, String)> = sqlx::query_as(
             "WITH locked AS (
-                 SELECT id, user_pubkey, pending_email, pending_password_hash
+                 SELECT id, user_pubkey, pending_email, pending_password_hash,
+                        pending_email_marketing_consent
                  FROM account_claim_tokens
                  WHERE confirmation_token = $1
                    AND tenant_id = $2
@@ -2965,31 +3078,66 @@ impl UserRepository {
                  pending_email = NULL,
                  pending_password_hash = NULL,
                  confirmation_expires_at = NULL,
-                 confirmation_sent_at = NULL
+                 confirmation_sent_at = NULL,
+                 pending_email_marketing_consent = 'never_asked'
              FROM locked
              WHERE t.id = locked.id
-             RETURNING locked.user_pubkey, locked.pending_email, locked.pending_password_hash",
+             RETURNING locked.user_pubkey, locked.pending_email, locked.pending_password_hash,
+                       locked.pending_email_marketing_consent",
         )
         .bind(confirmation_token)
         .bind(tenant_id)
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((user_pubkey, pending_email, pending_password_hash)) = consumed else {
+        let Some((user_pubkey, pending_email, pending_password_hash, pending_consent_raw)) =
+            consumed
+        else {
             tx.rollback().await?;
             return Ok(ClaimConsumeOutcome::TokenNotConsumable);
         };
 
+        let consent = super::email_marketing::EmailMarketingConsent::from_db(&pending_consent_raw)
+            .map_err(RepositoryError::Integrity)?;
+        let now = Utc::now();
+        let consent_state = consent.as_str();
+        let consent_at = match consent {
+            super::email_marketing::EmailMarketingConsent::NeverAsked => None,
+            _ => Some(now),
+        };
+        let consent_source = match consent {
+            super::email_marketing::EmailMarketingConsent::NeverAsked => None,
+            _ => Some("account_claim"),
+        };
+
         let result = sqlx::query(
             "UPDATE users
-             SET email = $1, password_hash = $2, email_verified = true, updated_at = $3
+             SET email = $1,
+                 password_hash = $2,
+                 email_verified = true,
+                 updated_at = $3,
+                 email_marketing_consent = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $6
+                     ELSE email_marketing_consent
+                 END,
+                 email_marketing_consent_at = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $7
+                     ELSE email_marketing_consent_at
+                 END,
+                 email_marketing_consent_source = CASE
+                     WHEN email_marketing_consent = 'never_asked' THEN $8
+                     ELSE email_marketing_consent_source
+                 END
              WHERE pubkey = $4 AND tenant_id = $5 AND email IS NULL",
         )
         .bind(&pending_email)
         .bind(&pending_password_hash)
-        .bind(Utc::now())
+        .bind(now)
         .bind(&user_pubkey)
         .bind(tenant_id)
+        .bind(consent_state)
+        .bind(consent_at)
+        .bind(consent_source)
         .execute(&mut *tx)
         .await;
 
@@ -3031,8 +3179,9 @@ impl UserRepository {
 
     /// Search for users matching an admin-support query.
     ///
-    /// Email queries use case-insensitive substring matching. Non-`npub` queries without an
-    /// `@` merge email substring matches with the username, vine ID, and hex-pubkey paths.
+    /// An npub or 64-digit hex key only searches by pubkey. Email queries use
+    /// case-insensitive substring matching. Other queries combine username,
+    /// Vine ID, and email substring matches.
     ///
     /// # Errors
     ///
@@ -3041,6 +3190,28 @@ impl UserRepository {
         &self,
         query: &str,
         tenant_id: i64,
+    ) -> Result<AdminUserLookup, RepositoryError> {
+        self.find_users_for_admin_with_options(query, tenant_id, false)
+            .await
+    }
+
+    /// Indexed-only admin lookup for automated callers (e.g. reclaim worker).
+    /// Matches exact pubkey, npub, LOWER(email), LOWER(username), and vine_id
+    /// without running unindexed REGEXP_REPLACE scans or fuzzy email matching.
+    pub async fn find_users_for_admin_exact(
+        &self,
+        query: &str,
+        tenant_id: i64,
+    ) -> Result<AdminUserLookup, RepositoryError> {
+        self.find_users_for_admin_with_options(query, tenant_id, true)
+            .await
+    }
+
+    async fn find_users_for_admin_with_options(
+        &self,
+        query: &str,
+        tenant_id: i64,
+        exact: bool,
     ) -> Result<AdminUserLookup, RepositoryError> {
         let normalized_query = query.to_lowercase();
         let (authoritative_pubkeys, primary_loose_pubkeys, email_loose_pubkeys) = if query
@@ -3060,20 +3231,25 @@ impl UserRepository {
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await?;
-                let email_pattern = format!("%{}%", escape_like_pattern(&normalized_query));
-                let substring_email: Vec<(String,)> = sqlx::query_as(
-                    "SELECT pubkey FROM users
-                     WHERE email ILIKE $1 ESCAPE '\\'
-                       AND LOWER(email) <> $2
-                       AND tenant_id = $3
-                     ORDER BY LOWER(email), pubkey
-                     LIMIT 20",
-                )
-                .bind(email_pattern)
-                .bind(&normalized_query)
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await?;
+                let substring_email: Vec<(String,)> = if exact {
+                    vec![]
+                } else {
+                    let email_pattern = format!("%{}%", escape_like_pattern(&normalized_query));
+                    sqlx::query_as(
+                        "SELECT pubkey FROM users
+                         WHERE email ILIKE $1 ESCAPE '\\'
+                           AND LOWER(email) <> $2
+                           AND tenant_id = $3
+                           AND email IS NOT NULL
+                         ORDER BY LOWER(email), pubkey
+                         LIMIT 20",
+                    )
+                    .bind(email_pattern)
+                    .bind(&normalized_query)
+                    .bind(tenant_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                };
                 (
                     exact_email.into_iter().map(|row| row.0).collect(),
                     vec![],
@@ -3092,92 +3268,118 @@ impl UserRepository {
                     });
                 }
             }
+        } else if query.len() == 64 && query.chars().all(|character| character.is_ascii_hexdigit())
+        {
+            // Direct 64-char hex pubkey — skip username, vine_id, and email scans.
+            (vec![normalized_query], vec![], vec![])
         } else {
-            let email_pattern =
-                (query.len() >= 3).then(|| format!("%{}%", escape_like_pattern(&normalized_query)));
-            let by_email: Vec<(String,)> = if let Some(email_pattern) = email_pattern {
-                sqlx::query_as(
-                    "SELECT pubkey FROM users
-                     WHERE email ILIKE $1 ESCAPE '\\' AND tenant_id = $2
-                     ORDER BY LOWER(email), pubkey
-                     LIMIT 20",
-                )
-                .bind(email_pattern)
-                .bind(tenant_id)
-                .fetch_all(&self.pool)
-                .await?
-            } else {
-                vec![]
-            };
-
-            // Username: case-insensitive, strip dots, hyphens, and underscores.
-            let by_username: Vec<(String,)> = sqlx::query_as(
+            // Interactive searches must include all case variants even when one
+            // matches literally. Numeric Vine IDs and exact searches can use equality.
+            let vine_sql = if exact || !query.chars().any(char::is_alphabetic) {
                 "SELECT pubkey FROM users
-                 WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) = LOWER(REGEXP_REPLACE($1, '[._\\-]', '', 'g'))
-                   AND tenant_id = $2
-                 ORDER BY pubkey
-                 LIMIT 20",
-            )
-            .bind(query)
-            .bind(tenant_id)
-            .fetch_all(&self.pool)
-            .await?;
-
-            let by_vine_id: Vec<(String,)> = sqlx::query_as(
-                "SELECT pubkey FROM users
-                 WHERE LOWER(vine_id) = LOWER($1) AND tenant_id = $2
-                 ORDER BY pubkey
-                 LIMIT 20",
-            )
-            .bind(query)
-            .bind(tenant_id)
-            .fetch_all(&self.pool)
-            .await?;
-
-            let by_hex_pubkey = if query.len() == 64
-                && query.chars().all(|character| character.is_ascii_hexdigit())
-            {
-                vec![query.to_lowercase()]
+                 WHERE vine_id = $1 AND tenant_id = $2 AND vine_id IS NOT NULL
+                 ORDER BY pubkey LIMIT 20"
             } else {
-                vec![]
+                "SELECT pubkey FROM users
+                 WHERE LOWER(vine_id) = LOWER($1) AND tenant_id = $2 AND vine_id IS NOT NULL
+                 ORDER BY pubkey LIMIT 20"
             };
-
-            let by_prefix = if by_username.is_empty() && query.len() >= 3 {
-                // Prefix search fallback (uses B-tree index on LOWER(username))
-                let normalized: String = query
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect::<String>()
-                    .to_lowercase();
-                let pattern = format!("{}%", normalized);
-                let by_prefix: Vec<(String,)> = sqlx::query_as(
-                    "SELECT pubkey FROM users
-                     WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) LIKE $1
-                       AND tenant_id = $2
-                     ORDER BY pubkey
-                     LIMIT 20",
-                )
-                .bind(&pattern)
+            let by_vine_id: Vec<(String,)> = sqlx::query_as(vine_sql)
+                .bind(query)
                 .bind(tenant_id)
                 .fetch_all(&self.pool)
                 .await?;
 
-                by_prefix.into_iter().map(|row| row.0).collect()
+            if exact {
+                // Exact indexed username match (uses idx_users_username_tenant_lower).
+                let by_username: Vec<(String,)> = sqlx::query_as(
+                    "SELECT pubkey FROM users
+                     WHERE LOWER(username) = $1
+                       AND tenant_id = $2
+                       AND username IS NOT NULL
+                     ORDER BY pubkey
+                     LIMIT 20",
+                )
+                .bind(&normalized_query)
+                .bind(tenant_id)
+                .fetch_all(&self.pool)
+                .await?;
+                let authoritative = by_username
+                    .into_iter()
+                    .chain(by_vine_id)
+                    .map(|row| row.0)
+                    .collect();
+                (authoritative, vec![], vec![])
             } else {
-                vec![]
-            };
+                let email_pattern = (query.len() >= 3)
+                    .then(|| format!("%{}%", escape_like_pattern(&normalized_query)));
+                let by_email: Vec<(String,)> = if let Some(email_pattern) = email_pattern {
+                    sqlx::query_as(
+                        "SELECT pubkey FROM users
+                         WHERE email ILIKE $1 ESCAPE '\\'
+                           AND tenant_id = $2
+                           AND email IS NOT NULL
+                         ORDER BY LOWER(email), pubkey
+                         LIMIT 20",
+                    )
+                    .bind(email_pattern)
+                    .bind(tenant_id)
+                    .fetch_all(&self.pool)
+                    .await?
+                } else {
+                    vec![]
+                };
 
-            let authoritative = by_username
-                .into_iter()
-                .chain(by_vine_id)
-                .map(|row| row.0)
-                .chain(by_hex_pubkey)
-                .collect();
-            (
-                authoritative,
-                by_prefix,
-                by_email.into_iter().map(|row| row.0).collect(),
-            )
+                // Username: case-insensitive, strip dots, hyphens, and underscores.
+                let by_username: Vec<(String,)> = sqlx::query_as(
+                    "SELECT pubkey FROM users
+                     WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) = LOWER(REGEXP_REPLACE($1, '[._\\-]', '', 'g'))
+                       AND tenant_id = $2
+                       AND username IS NOT NULL
+                     ORDER BY pubkey
+                     LIMIT 20",
+                )
+                .bind(query)
+                .bind(tenant_id)
+                .fetch_all(&self.pool)
+                .await?;
+
+                let by_prefix = if by_username.is_empty() && query.len() >= 3 {
+                    let normalized: String = query
+                        .chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                        .to_lowercase();
+                    let pattern = format!("{}%", normalized);
+                    let by_prefix: Vec<(String,)> = sqlx::query_as(
+                        "SELECT pubkey FROM users
+                         WHERE LOWER(REGEXP_REPLACE(username, '[._\\-]', '', 'g')) LIKE $1
+                           AND tenant_id = $2
+                           AND username IS NOT NULL
+                         ORDER BY pubkey
+                         LIMIT 20",
+                    )
+                    .bind(&pattern)
+                    .bind(tenant_id)
+                    .fetch_all(&self.pool)
+                    .await?;
+
+                    by_prefix.into_iter().map(|row| row.0).collect()
+                } else {
+                    vec![]
+                };
+
+                let authoritative = by_username
+                    .into_iter()
+                    .chain(by_vine_id)
+                    .map(|row| row.0)
+                    .collect();
+                (
+                    authoritative,
+                    by_prefix,
+                    by_email.into_iter().map(|row| row.0).collect(),
+                )
+            }
         };
 
         let authoritative_pubkey_set: std::collections::HashSet<String> =
@@ -3612,6 +3814,303 @@ impl UserRepository {
             bunker_pubkeys,
         }))
     }
+
+    /// Atomically reverse a claim on a preloaded Vine account (`vine_id IS NOT NULL`),
+    /// revoking all active sessions, OAuth/bunker grants, device sessions, ATProto sessions,
+    /// linked social identities, and pending verification/reset tokens while preserving
+    /// `personal_keys`, `vine_id`, `username`, and `display_name`.
+    ///
+    /// Optionally mints a fresh claim token in the same transaction when `new_token` is `Some`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reset_claimed_vine_account(
+        &self,
+        user_pubkey: &str,
+        tenant_id: i64,
+        actor_pubkey: &str,
+        reason: &str,
+        new_token: Option<&str>,
+        metadata: crate::types::claim_token::ClaimTokenMetadata<'_>,
+    ) -> Result<ResetVineClaimOutcome, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+
+        // Follow the same lock order as claim consumption (`account_claim_tokens` before `users`).
+        super::ClaimTokenRepository::lock_for_user_in_tx(&mut tx, user_pubkey, tenant_id).await?;
+
+        let user_row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT vine_id, email, (password_hash IS NOT NULL) AS has_password
+             FROM users
+             WHERE pubkey = $1 AND tenant_id = $2
+             FOR UPDATE",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some((vine_id_opt, email_opt, has_password)) = user_row else {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotFound);
+        };
+
+        let Some(vine_id) = vine_id_opt else {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotVineAccount);
+        };
+
+        if email_opt.is_none() && !has_password {
+            tx.rollback().await?;
+            return Ok(ResetVineClaimOutcome::NotClaimed);
+        }
+
+        // Collect bunker pubkeys before deleting OAuth authorizations so the caller can
+        // notify the signer daemon after commit.
+        let bunker_pubkeys: Vec<String> = sqlx::query_scalar(
+            "SELECT bunker_public_key FROM oauth_authorizations
+             WHERE user_pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let oauth_authorizations_revoked = sqlx::query(
+            "DELETE FROM oauth_authorizations WHERE user_pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+        sqlx::query("DELETE FROM oauth_codes WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM oauth_device_grants WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let device_sessions_revoked = sqlx::query(
+            "UPDATE oauth_device_sessions
+             SET revoked_at = COALESCE(revoked_at, NOW())
+             WHERE user_pubkey = $1 AND tenant_id = $2 AND revoked_at IS NULL",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
+
+        sqlx::query("DELETE FROM atproto_oauth_sessions WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(user_pubkey)
+            .bind(tenant_id)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM email_verification_tokens WHERE user_pubkey = $1")
+            .bind(user_pubkey)
+            .execute(&mut *tx)
+            .await?;
+
+        sqlx::query("DELETE FROM password_reset_tokens WHERE user_pubkey = $1")
+            .bind(user_pubkey)
+            .execute(&mut *tx)
+            .await?;
+
+        // Stage Apple grant revocations before removing linked social identities.
+        sqlx::query(
+            "SELECT id FROM user_identities WHERE tenant_id = $1 AND user_pubkey = $2
+             AND provider = 'apple' FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .bind(user_pubkey)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO apple_grant_revocations (client_id, encrypted_token)
+             SELECT grant_row.client_id, grant_row.encrypted_token
+             FROM apple_identity_grants grant_row JOIN user_identities identity
+               ON grant_row.identity_id = identity.id
+             WHERE identity.tenant_id = $1 AND identity.user_pubkey = $2",
+        )
+        .bind(tenant_id)
+        .bind(user_pubkey)
+        .execute(&mut *tx)
+        .await?;
+
+        let social_identities_removed =
+            sqlx::query("DELETE FROM user_identities WHERE user_pubkey = $1 AND tenant_id = $2")
+                .bind(user_pubkey)
+                .bind(tenant_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected() as i64;
+
+        // Tombstone any opted-in marketing contact for the previous claimant before clearing email.
+        sqlx::query(
+            "INSERT INTO email_marketing_deletions (tenant_id, email, deleted_at)
+             SELECT tenant_id, email, NOW() FROM users
+             WHERE pubkey = $1 AND tenant_id = $2
+               AND email IS NOT NULL
+               AND email_marketing_consent = 'opted_in'",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO email_marketing_deletions (tenant_id, email, deleted_at)
+             SELECT DISTINCT c.tenant_id, c.old_email, NOW()
+             FROM email_marketing_email_changes c
+             WHERE c.pubkey = $1 AND c.tenant_id = $2
+               AND NOT EXISTS (
+                   SELECT 1 FROM email_marketing_deletions d
+                   WHERE d.tenant_id = c.tenant_id AND d.email = c.old_email
+               )",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM email_marketing_email_changes WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        // Invalidate any still-open claim tokens before optionally issuing a fresh one.
+        sqlx::query(
+            "UPDATE account_claim_tokens
+             SET expires_at = NOW(),
+                 invalidated_at = NOW(),
+                 invalidated_by = $3,
+                 invalidation_reason = 'claim_reset'
+             WHERE user_pubkey = $1
+               AND tenant_id = $2
+               AND used_at IS NULL
+               AND invalidated_at IS NULL
+               AND expires_at > NOW()",
+        )
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .bind(actor_pubkey)
+        .execute(&mut *tx)
+        .await?;
+
+        // Reset account credentials and consent back to unclaimed preloaded state while
+        // preserving pubkey, vine_id, username, display_name, and personal_keys.
+        sqlx::query(
+            "UPDATE users
+             SET email = NULL,
+                 password_hash = NULL,
+                 email_verified = false,
+                 email_verification_token = NULL,
+                 email_verification_expires_at = NULL,
+                 email_verification_sent_at = NULL,
+                 password_reset_token = NULL,
+                 password_reset_expires_at = NULL,
+                 pending_email = NULL,
+                 pending_email_old_token = NULL,
+                 pending_email_new_token = NULL,
+                 pending_email_expires_at = NULL,
+                 pending_email_sent_at = NULL,
+                 pending_email_old_confirmed_at = NULL,
+                 pending_email_new_confirmed_at = NULL,
+                 email_marketing_consent = 'never_asked',
+                 email_marketing_consent_at = NULL,
+                 email_marketing_consent_source = NULL,
+                 email_marketing_consent_app_version = NULL,
+                 email_marketing_global_optout = NULL,
+                 email_marketing_optout_observed_at = NULL,
+                 status_version = status_version + 1,
+                 updated_at = $1
+             WHERE pubkey = $2 AND tenant_id = $3 AND vine_id IS NOT NULL",
+        )
+        .bind(Utc::now())
+        .bind(user_pubkey)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+
+        let new_claim_token = match new_token {
+            Some(tok) => Some(
+                super::ClaimTokenRepository::create_in_tx_with_metadata(
+                    &mut tx,
+                    tok,
+                    user_pubkey,
+                    Some(actor_pubkey),
+                    tenant_id,
+                    metadata,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+
+        super::AdminAuditEventRepository::record_in_transaction(
+            &mut tx,
+            super::AdminAuditEventRecord {
+                tenant_id,
+                actor_pubkey: actor_pubkey.to_string(),
+                action: "vine_claim_reset".to_string(),
+                target_resource_type: "user".to_string(),
+                target_resource_id: Some(user_pubkey.to_string()),
+                target_client_id: None,
+                metadata_json: serde_json::json!({
+                    "vine_id": vine_id,
+                    "reason": reason,
+                    "oauth_authorizations_revoked": oauth_authorizations_revoked,
+                    "device_sessions_revoked": device_sessions_revoked,
+                    "social_identities_removed": social_identities_removed,
+                    "issued_new_token": new_claim_token.is_some(),
+                }),
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(ResetVineClaimOutcome::Reset(Box::new(
+            ResetVineClaimResult {
+                pubkey: user_pubkey.to_string(),
+                vine_id,
+                oauth_authorizations_revoked,
+                device_sessions_revoked,
+                social_identities_removed,
+                bunker_pubkeys,
+                new_claim_token,
+            },
+        )))
+    }
+}
+
+/// Result of resetting a claimed preloaded Vine account back to unclaimed state.
+#[derive(Debug)]
+pub struct ResetVineClaimResult {
+    pub pubkey: String,
+    pub vine_id: String,
+    pub oauth_authorizations_revoked: i64,
+    pub device_sessions_revoked: i64,
+    pub social_identities_removed: i64,
+    pub bunker_pubkeys: Vec<String>,
+    pub new_claim_token: Option<crate::types::claim_token::ClaimToken>,
+}
+
+/// Outcome of [`UserRepository::reset_claimed_vine_account`].
+#[derive(Debug)]
+pub enum ResetVineClaimOutcome {
+    Reset(Box<ResetVineClaimResult>),
+    NotFound,
+    NotVineAccount,
+    NotClaimed,
 }
 
 /// Result of account deletion for logging and signer notification.
@@ -3642,7 +4141,7 @@ pub enum AccountDeletionOutcome {
 mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
-    use nostr_sdk::Keys;
+    use nostr_sdk::{Keys, ToBech32};
     use sqlx::postgres::PgPoolOptions;
     use sqlx::PgPool;
 
@@ -4567,6 +5066,139 @@ mod tests {
         for pubkey in username_pubkeys.iter().chain(&email_pubkeys) {
             cleanup_user(&pool, pubkey).await;
         }
+    }
+
+    #[tokio::test]
+    async fn test_find_users_for_admin_keeps_prefix_and_case_variants_on_vine_id_hit() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let query = format!("vine{}", test_suffix());
+        let vine = Keys::generate().public_key().to_hex();
+        let variant = Keys::generate().public_key().to_hex();
+        let prefix = Keys::generate().public_key().to_hex();
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, vine_id)
+             VALUES ($1, 1, $2), ($3, 1, $4)",
+        )
+        .bind(&vine)
+        .bind(&query)
+        .bind(&variant)
+        .bind(query.to_uppercase())
+        .execute(&pool)
+        .await
+        .unwrap();
+        create_user_with_username(&pool, &prefix, &format!("{query}more")).await;
+
+        let interactive = repo.find_users_for_admin(&query, 1).await.unwrap();
+        assert!(interactive.users.iter().any(|user| {
+            user.pubkey == prefix && user.match_kind == AdminUserMatchKind::Partial
+        }));
+        assert_eq!(interactive.authoritative_count, 2);
+        for key in [&vine, &variant] {
+            assert!(interactive
+                .users
+                .iter()
+                .any(|user| user.pubkey == *key && user.authoritative));
+        }
+
+        let exact = repo.find_users_for_admin_exact(&query, 1).await.unwrap();
+        assert_eq!(exact.users.len(), 1);
+        assert_eq!(exact.users[0].pubkey, vine);
+        assert!(exact.users[0].authoritative);
+
+        for key in [&vine, &variant, &prefix] {
+            cleanup_user(&pool, key).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn test_find_users_for_admin_exact_skips_partial_and_normalized_scans() {
+        let pool = setup_pool().await;
+        let repo = UserRepository::new(pool.clone());
+        let suffix = test_suffix();
+
+        let exact_keys = Keys::generate();
+        let exact_pubkey = exact_keys.public_key().to_hex();
+        let exact_npub = exact_keys.public_key().to_bech32().unwrap();
+        let exact_username = format!("ExactUser-{suffix}");
+        let exact_email = format!("exact-{suffix}@lookup.test");
+        let exact_vine_id = format!("999{suffix}");
+
+        let dotted_pubkey = Keys::generate().public_key().to_hex();
+        let prefix_pubkey = Keys::generate().public_key().to_hex();
+        let substring_email_pubkey = Keys::generate().public_key().to_hex();
+
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, email, email_verified, username, vine_id, created_at, updated_at)
+             VALUES ($1, 1, $2, TRUE, $3, $4, NOW(), NOW())",
+        )
+        .bind(&exact_pubkey)
+        .bind(&exact_email)
+        .bind(&exact_username)
+        .bind(&exact_vine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        create_user_with_username(&pool, &dotted_pubkey, &format!("exact.user-{suffix}")).await;
+        create_user_with_username(&pool, &prefix_pubkey, &format!("exactuser-{suffix}-more")).await;
+        create_user_with_email(
+            &pool,
+            &substring_email_pubkey,
+            &format!("prefix-{exact_email}"),
+        )
+        .await;
+
+        // Exact username match (case-insensitive) excludes dotted/prefix/substring rows.
+        let by_username = repo
+            .find_users_for_admin_exact(&exact_username.to_lowercase(), 1)
+            .await
+            .unwrap();
+        assert_eq!(by_username.users.len(), 1);
+        assert_eq!(by_username.users[0].pubkey, exact_pubkey);
+        assert!(by_username.authoritative_match);
+
+        // Punctuation-stripped query does not match in exact mode.
+        let stripped = repo
+            .find_users_for_admin_exact(&format!("exactuser{suffix}"), 1)
+            .await
+            .unwrap();
+        assert!(stripped.users.is_empty());
+
+        // Exact email match excludes substring emails.
+        let by_email = repo
+            .find_users_for_admin_exact(&exact_email.to_uppercase(), 1)
+            .await
+            .unwrap();
+        assert_eq!(by_email.users.len(), 1);
+        assert_eq!(by_email.users[0].pubkey, exact_pubkey);
+
+        // Exact vine_id, hex pubkey (upper & lower), and npub all resolve cleanly.
+        for query in [
+            exact_vine_id.as_str(),
+            exact_pubkey.as_str(),
+            exact_pubkey.to_uppercase().as_str(),
+            exact_npub.as_str(),
+        ] {
+            let found = repo.find_users_for_admin_exact(query, 1).await.unwrap();
+            assert_eq!(found.users.len(), 1, "expected exact match for {query}");
+            assert_eq!(found.users[0].pubkey, exact_pubkey);
+            assert!(found.authoritative_match);
+        }
+
+        // Missing 64-char hex pubkey returns empty without error.
+        let missing_hex = Keys::generate().public_key().to_hex();
+        let missing = repo
+            .find_users_for_admin_exact(&missing_hex, 1)
+            .await
+            .unwrap();
+        assert!(missing.users.is_empty());
+        assert!(!missing.authoritative_match);
+
+        cleanup_user(&pool, &exact_pubkey).await;
+        cleanup_user(&pool, &dotted_pubkey).await;
+        cleanup_user(&pool, &prefix_pubkey).await;
+        cleanup_user(&pool, &substring_email_pubkey).await;
     }
 
     #[tokio::test]

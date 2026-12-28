@@ -19,9 +19,12 @@ use keycast_core::repositories::{
     test_redirect_pattern, AdminAuditEventRecord, AdminAuditEventRepository, AdminUserDetails,
     AdminUserLookup, AdminUserMatchKind, AuthEventRepository, ClaimTokenRepository,
     FullAdminStatusRow, OAuthAuthorizationRepository, RegisteredClient, RegisteredClientRepository,
-    RepositoryError, SetVerifiedMinorOutcome, SupportAdminRepository, UserRepository,
+    RepositoryError, ResetVineClaimOutcome, SetVerifiedMinorOutcome, SupportAdminRepository,
+    UserRepository,
 };
-use keycast_core::types::claim_token::generate_claim_token;
+use keycast_core::types::claim_token::{
+    generate_claim_token, normalize_claim_attribution_tag, ClaimTokenMetadata,
+};
 use keycast_core::types::user::UserStatus;
 
 /// Admin token expiry in days (30 days for long-lived admin tokens)
@@ -447,6 +450,10 @@ async fn generate_preload_ucan(
 #[derive(Debug, Deserialize)]
 pub struct CreateClaimTokenRequest {
     pub vine_id: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -527,6 +534,11 @@ pub async fn create_claim_token(
         return Err(ApiError::forbidden("Admin access required"));
     }
 
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
     // Find user by vine_id
     let user_repo = UserRepository::new(pool.clone());
     let user_pubkey = user_repo
@@ -548,7 +560,16 @@ pub async fn create_claim_token(
     let token = generate_claim_token();
     let claim_token_repo = ClaimTokenRepository::new(pool.clone());
     let (claim_token, invalidated_prior) = claim_token_repo
-        .create_with_prior_invalidation(&token, &user_pubkey, Some(&auth.pubkey), tenant_id)
+        .create_with_prior_invalidation_and_metadata(
+            &token,
+            &user_pubkey,
+            Some(&auth.pubkey),
+            tenant_id,
+            ClaimTokenMetadata {
+                source: source.as_deref(),
+                batch_id: batch_id.as_deref(),
+            },
+        )
         .await?;
 
     if invalidated_prior > 0 {
@@ -588,6 +609,10 @@ pub struct BatchCreateClaimTokensRequest {
     pub vine_ids: Vec<String>,
     /// If provided, send claim links to this email address for all tokens
     pub delivery_email: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -634,6 +659,11 @@ pub async fn batch_create_claim_tokens(
             return Err(ApiError::bad_request("Invalid delivery_email format"));
         }
     }
+
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
 
     // Dedup vine_ids to prevent creating multiple tokens for the same user
     let mut seen = std::collections::HashSet::new();
@@ -725,7 +755,16 @@ pub async fn batch_create_claim_tokens(
         // Generate and persist claim token
         let token = generate_claim_token();
         let claim_token = match claim_token_repo
-            .create(&token, &user_pubkey, Some(&auth.pubkey), tenant_id)
+            .create_with_metadata(
+                &token,
+                &user_pubkey,
+                Some(&auth.pubkey),
+                tenant_id,
+                ClaimTokenMetadata {
+                    source: source.as_deref(),
+                    batch_id: batch_id.as_deref(),
+                },
+            )
             .await
         {
             Ok(ct) => ct,
@@ -836,8 +875,187 @@ pub async fn invalidate_claim_token(
 }
 
 // ============================================================================
+// POST /api/admin/claim-tokens/reset - Reverse a claim on a recovered Vine account
+// ============================================================================
+
+/// Maximum length for the required audit reason on a Vine claim reset.
+const RESET_VINE_CLAIM_REASON_MAX_LEN: usize = 500;
+
+#[derive(Debug, Deserialize)]
+pub struct ResetVineClaimRequest {
+    pub vine_id: String,
+    pub reason: String,
+    #[serde(default)]
+    pub issue_new_token: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResetVineClaimResponse {
+    pub pubkey: String,
+    pub vine_id: String,
+    pub oauth_authorizations_revoked: i64,
+    pub device_sessions_revoked: i64,
+    pub social_identities_removed: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claim_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+/// Reverse a claim on a preloaded Vine account (`vine_id IS NOT NULL`),
+/// revoking all active sessions, OAuth/bunker grants, device sessions, and
+/// linked social identities while preserving `personal_keys`. Optionally
+/// mints a fresh 14-day claim link for the verified owner.
+///
+/// Requires full admin (`is_full_admin`): support admins cannot reset live
+/// claimed accounts.
+pub async fn reset_vine_claim(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    auth: UcanAuth,
+    Json(req): Json<ResetVineClaimRequest>,
+) -> ApiResult<Json<ResetVineClaimResponse>> {
+    let tenant_id = tenant.0.id;
+    let pool = &auth_state.state.db;
+
+    if !is_full_admin(&auth) {
+        tracing::warn!(
+            "Vine claim reset denied (not full admin) for pubkey: {}",
+            &auth.pubkey
+        );
+        return Err(ApiError::forbidden("Full admin access required"));
+    }
+
+    let reason = req.reason.trim();
+    if reason.is_empty() {
+        return Err(ApiError::bad_request("reason must not be empty"));
+    }
+    if reason.chars().count() > RESET_VINE_CLAIM_REASON_MAX_LEN {
+        return Err(ApiError::bad_request(format!(
+            "reason must be at most {} characters",
+            RESET_VINE_CLAIM_REASON_MAX_LEN
+        )));
+    }
+
+    let source = normalize_claim_attribution_tag(req.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(req.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
+    let user_repo = UserRepository::new(pool.clone());
+    let user_pubkey = user_repo
+        .find_pubkey_by_vine_id(&req.vine_id, tenant_id)
+        .await?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("User with vine_id {} not found", req.vine_id))
+        })?;
+
+    let candidate_token = req.issue_new_token.then(generate_claim_token);
+    let outcome = user_repo
+        .reset_claimed_vine_account(
+            &user_pubkey,
+            tenant_id,
+            &auth.pubkey,
+            reason,
+            candidate_token.as_deref(),
+            ClaimTokenMetadata {
+                source: source.as_deref(),
+                batch_id: batch_id.as_deref(),
+            },
+        )
+        .await?;
+
+    let result = match outcome {
+        ResetVineClaimOutcome::Reset(result) => result,
+        ResetVineClaimOutcome::NotFound => {
+            return Err(ApiError::not_found(format!(
+                "User with vine_id {} not found",
+                req.vine_id
+            )));
+        }
+        ResetVineClaimOutcome::NotVineAccount => {
+            return Err(ApiError::conflict(
+                "not_a_vine_account: claim reset only applies to preloaded Vine accounts",
+            ));
+        }
+        ResetVineClaimOutcome::NotClaimed => {
+            return Err(ApiError::conflict(
+                "account_unclaimed: account is not currently claimed",
+            ));
+        }
+    };
+
+    super::nostr_rpc::invalidate_account_status_cache(
+        &auth_state.state.account_status_cache,
+        &result.pubkey,
+        tenant_id,
+    )
+    .await;
+
+    if let Some(tx) = &auth_state.auth_tx {
+        use keycast_core::authorization_channel::AuthorizationCommand;
+        for bunker_pubkey in &result.bunker_pubkeys {
+            if let Err(e) = tx
+                .send(AuthorizationCommand::Remove {
+                    bunker_pubkey: bunker_pubkey.clone(),
+                })
+                .await
+            {
+                tracing::warn!(
+                    "Failed to notify signer daemon of bunker removal after Vine claim reset: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    let app_url = std::env::var("APP_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
+    let (claim_url, expires_at) = match &result.new_claim_token {
+        Some(ct) => (
+            Some(format!("{}/api/claim?token={}", app_url, ct.token)),
+            Some(ct.expires_at.to_rfc3339()),
+        ),
+        None => (None, None),
+    };
+
+    tracing::info!(
+        event = "vine_claim_reset",
+        vine_id = %result.vine_id,
+        pubkey = %result.pubkey,
+        actor = %auth.pubkey,
+        oauth_authorizations_revoked = result.oauth_authorizations_revoked,
+        device_sessions_revoked = result.device_sessions_revoked,
+        social_identities_removed = result.social_identities_removed,
+        issued_new_token = claim_url.is_some(),
+        "Recovered Vine account claim reset"
+    );
+
+    Ok(Json(ResetVineClaimResponse {
+        pubkey: result.pubkey,
+        vine_id: result.vine_id,
+        oauth_authorizations_revoked: result.oauth_authorizations_revoked,
+        device_sessions_revoked: result.device_sessions_revoked,
+        social_identities_removed: result.social_identities_removed,
+        claim_url,
+        expires_at,
+    }))
+}
+
+// ============================================================================
 // GET /api/admin/claim-tokens/stats - Aggregate claim token statistics
 // ============================================================================
+
+#[derive(Debug, Default, Deserialize)]
+pub struct GetClaimTokenStatsQuery {
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub batch_id: Option<String>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct ClaimTokenStatsResponse {
@@ -845,12 +1063,17 @@ pub struct ClaimTokenStatsResponse {
     pub total_claimed: i64,
     pub total_expired: i64,
     pub total_pending: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
 }
 
 pub async fn get_claim_token_stats(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<AuthState>,
     auth: UcanAuth,
+    Query(query): Query<GetClaimTokenStatsQuery>,
 ) -> ApiResult<Json<ClaimTokenStatsResponse>> {
     let tenant_id = tenant.0.id;
     let pool = &auth_state.state.db;
@@ -859,14 +1082,23 @@ pub async fn get_claim_token_stats(
         return Err(ApiError::forbidden("Admin access required"));
     }
 
+    let source = normalize_claim_attribution_tag(query.source.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid source: {}", msg)))?;
+    let batch_id = normalize_claim_attribution_tag(query.batch_id.as_deref())
+        .map_err(|msg| ApiError::bad_request(format!("Invalid batch_id: {}", msg)))?;
+
     let claim_token_repo = ClaimTokenRepository::new(pool.clone());
-    let stats = claim_token_repo.get_stats(tenant_id).await?;
+    let stats = claim_token_repo
+        .get_stats_filtered(tenant_id, source.as_deref(), batch_id.as_deref())
+        .await?;
 
     Ok(Json(ClaimTokenStatsResponse {
         total_generated: stats.total_generated,
         total_claimed: stats.total_claimed,
         total_expired: stats.total_expired,
         total_pending: stats.total_pending,
+        source,
+        batch_id,
     }))
 }
 
@@ -877,6 +1109,10 @@ pub async fn get_claim_token_stats(
 #[derive(Debug, Deserialize)]
 pub struct UserLookupQuery {
     pub q: String,
+    /// When true, restrict lookup to indexed exact matches (pubkey, npub,
+    /// LOWER(email), LOWER(username), vine_id) and skip fuzzy/substring scans.
+    #[serde(default)]
+    pub exact: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -1117,8 +1353,8 @@ mod user_lookup_response_tests {
     use super::{
         apply_name_promotion, authoritative_name_promotion_timeout, await_name_promotion_within,
         canonicalize_lookup_query, deduplicate_suggested_users, should_fetch_email_suggestions,
-        AdminUserDetails, CanonicalLookup, UserLookupDetails, UserLookupResponse, UserStatus,
-        ADMIN_NAME_PROMOTION_TIMEOUT,
+        AdminUserDetails, CanonicalLookup, UserLookupDetails, UserLookupQuery, UserLookupResponse,
+        UserStatus, ADMIN_NAME_PROMOTION_TIMEOUT,
     };
     use chrono::Utc;
     use keycast_core::repositories::{AdminUserLookup, AdminUserMatchKind};
@@ -1146,6 +1382,33 @@ mod user_lookup_response_tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[test]
+    fn user_lookup_query_exact_defaults_to_false_and_parses_true() {
+        let default_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice"),
+        )
+        .expect("default query should parse")
+        .0;
+        assert_eq!(default_query.q, "alice");
+        assert!(!default_query.exact);
+
+        let exact_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice&exact=true"),
+        )
+        .expect("exact=true should parse")
+        .0;
+        assert_eq!(exact_query.q, "alice");
+        assert!(exact_query.exact);
+
+        let non_exact_query = axum::extract::Query::<UserLookupQuery>::try_from_uri(
+            &axum::http::Uri::from_static("/api/admin/user-lookup?q=alice&exact=false"),
+        )
+        .expect("exact=false should parse")
+        .0;
+        assert_eq!(non_exact_query.q, "alice");
+        assert!(!non_exact_query.exact);
     }
 
     #[test]
@@ -1543,9 +1806,15 @@ pub async fn get_user_lookup(
     let canonical = canonicalize_lookup_query(q, &handle_domain);
 
     let user_repo = UserRepository::new(pool.clone());
-    let mut lookup = user_repo
-        .find_users_for_admin(&canonical.query, tenant_id)
-        .await?;
+    let mut lookup = if query.exact {
+        user_repo
+            .find_users_for_admin_exact(&canonical.query, tenant_id)
+            .await?
+    } else {
+        user_repo
+            .find_users_for_admin(&canonical.query, tenant_id)
+            .await?
+    };
 
     // The Divine name server is authoritative for handles, so consult it for any handle-shaped
     // query even when a local row already matches: a stale local `username` must not shadow the
@@ -1568,7 +1837,7 @@ pub async fn get_user_lookup(
         let resolved = match promoted_name {
             Some(Ok(Some(hex_pubkey))) => Some(
                 user_repo
-                    .find_users_for_admin(&hex_pubkey, tenant_id)
+                    .find_users_for_admin_exact(&hex_pubkey, tenant_id)
                     .await?,
             ),
             _ => None,
@@ -1589,19 +1858,26 @@ pub async fn get_user_lookup(
     // The mailbox reading leads because it is the query exactly as support typed it; the handle
     // reading required stripping a suffix.
     if let Some(email_form) = canonical.email_form.as_deref() {
-        let by_email = user_repo
-            .find_users_for_admin(email_form, tenant_id)
-            .await?;
+        let by_email = if query.exact {
+            user_repo
+                .find_users_for_admin_exact(email_form, tenant_id)
+                .await?
+        } else {
+            user_repo
+                .find_users_for_admin(email_form, tenant_id)
+                .await?
+        };
         lookup = by_email.merge_ranked_results(lookup);
     }
 
-    let suggested_users = if should_fetch_email_suggestions(lookup.authoritative_match) {
-        user_repo
-            .suggest_users_for_admin(&canonical.query, tenant_id)
-            .await?
-    } else {
-        vec![]
-    };
+    let suggested_users =
+        if !query.exact && should_fetch_email_suggestions(lookup.authoritative_match) {
+            user_repo
+                .suggest_users_for_admin(&canonical.query, tenant_id)
+                .await?
+        } else {
+            vec![]
+        };
     let suggested_users = deduplicate_suggested_users(&lookup.users, suggested_users);
 
     let oauth_repo = OAuthAuthorizationRepository::new(pool.clone());
@@ -2140,6 +2416,7 @@ pub struct RegisteredClientView {
     pub client_id: String,
     pub name: String,
     pub allowed_redirect_uris: Vec<String>,
+    pub is_trusted: bool,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -2151,6 +2428,7 @@ impl From<RegisteredClient> for RegisteredClientView {
             client_id: c.client_id,
             name: c.name,
             allowed_redirect_uris: c.allowed_redirect_uris,
+            is_trusted: c.is_trusted,
             created_at: c.created_at.to_rfc3339(),
             updated_at: c.updated_at.to_rfc3339(),
         }
@@ -2190,6 +2468,7 @@ async fn record_registered_client_audit(
     let metadata = serde_json::json!({
         "name": client.name,
         "allowed_redirect_uris": client.allowed_redirect_uris,
+        "is_trusted": client.is_trusted,
     });
     let repo = AdminAuditEventRepository::new(pool.clone());
     if let Err(error) = repo
@@ -2228,10 +2507,12 @@ async fn record_registered_client_update_audit(
         "before": {
             "name": before.name,
             "allowed_redirect_uris": before.allowed_redirect_uris,
+            "is_trusted": before.is_trusted,
         },
         "after": {
             "name": after.name,
             "allowed_redirect_uris": after.allowed_redirect_uris,
+            "is_trusted": after.is_trusted,
         },
     });
     let repo = AdminAuditEventRepository::new(pool.clone());
@@ -2280,6 +2561,8 @@ pub struct CreateRegisteredClientRequest {
     pub client_id: String,
     pub name: String,
     pub allowed_redirect_uris: Vec<String>,
+    #[serde(default)]
+    pub is_trusted: bool,
 }
 
 /// POST /api/admin/registered-clients
@@ -2301,6 +2584,7 @@ pub async fn create_registered_client(
             req.client_id.trim(),
             req.name.trim(),
             &req.allowed_redirect_uris,
+            req.is_trusted,
         )
         .await
         .map_err(map_repo_error)?;
@@ -2329,6 +2613,9 @@ pub struct UpdateRegisteredClientRequest {
     /// When provided, this REPLACES the current list — patterns not present in
     /// the new list are removed.
     pub allowed_redirect_uris: Option<Vec<String>>,
+    /// Whether this client is trusted to auto-approve valid policy scopes for
+    /// authenticated users. Omit to keep existing.
+    pub is_trusted: Option<bool>,
 }
 
 /// PATCH /api/admin/registered-clients/:id
@@ -2343,9 +2630,9 @@ pub async fn update_registered_client(
         return Err(ApiError::forbidden("Full admin access required"));
     }
 
-    if req.name.is_none() && req.allowed_redirect_uris.is_none() {
+    if req.name.is_none() && req.allowed_redirect_uris.is_none() && req.is_trusted.is_none() {
         return Err(ApiError::bad_request(
-            "Provide at least one of: name, allowed_redirect_uris",
+            "Provide at least one of: name, allowed_redirect_uris, is_trusted",
         ));
     }
 
@@ -2356,6 +2643,7 @@ pub async fn update_registered_client(
             tenant.0.id,
             req.name.as_deref(),
             req.allowed_redirect_uris.as_deref(),
+            req.is_trusted,
         )
         .await
         .map_err(map_repo_error)?;
@@ -2451,6 +2739,19 @@ pub(crate) fn authorize_service_token(headers: &HeaderMap) -> Result<(), ApiErro
     )
 }
 
+/// Constant-time bearer check against the read-only minor-status credential.
+///
+/// Deliberately separate from `KEYCAST_SERVICE_TOKEN` so callers that only need
+/// to check `verified_minor` (such as the quest service) cannot reach
+/// account-mutating or broader service-admin routes, and vice versa.
+fn authorize_minor_status_read_token(headers: &HeaderMap) -> Result<(), ApiError> {
+    authorize_configured_service_token(
+        headers,
+        "KEYCAST_MINOR_STATUS_READ_TOKEN",
+        "Minor status read credential not configured",
+    )
+}
+
 /// Constant-time bearer check for a service credential held in an environment
 /// variable. Callers supply the missing-configuration message so each endpoint
 /// controls whether its response names the credential.
@@ -2538,6 +2839,38 @@ pub async fn get_user_status_admin(
         verified_minor_at,
         email_unconfirmed,
         status_version,
+    }))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MinorStatusResponse {
+    pub verified_minor: bool,
+}
+
+/// Read-only lookup of whether a Keycast account is an approved minor.
+///
+/// Authorized by `KEYCAST_MINOR_STATUS_READ_TOKEN` (never `KEYCAST_SERVICE_TOKEN`).
+/// Returns only `{ "verified_minor": bool }` for existing accounts in the caller's
+/// tenant, 404 when Keycast has no row for the pubkey, and 400 for malformed pubkeys.
+pub async fn get_user_minor_status_admin(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Path(pubkey): Path<String>,
+) -> ApiResult<Json<MinorStatusResponse>> {
+    authorize_minor_status_read_token(&headers)?;
+    validate_pubkey_path(&pubkey)?;
+
+    let tenant_id = tenant.0.id;
+    let user_repo = UserRepository::new(auth_state.state.db.clone());
+
+    let row = user_repo
+        .get_verified_minor(&pubkey, tenant_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("User not found"))?;
+
+    Ok(Json(MinorStatusResponse {
+        verified_minor: row.verified_minor,
     }))
 }
 
