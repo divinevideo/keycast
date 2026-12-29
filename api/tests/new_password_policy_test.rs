@@ -135,7 +135,7 @@ async fn all_new_password_paths_share_policy_without_changing_legacy_login() {
             auth::register(
                 tenant(),
                 State(state.clone()),
-                Extension(sender.clone()),
+                Extension(delivery.clone()),
                 HeaderMap::new(),
                 Json(serde_json::from_value(request.clone()).unwrap()),
             )
@@ -256,7 +256,7 @@ async fn all_new_password_paths_share_policy_without_changing_legacy_login() {
             "browser" => auth::register(
                 tenant(),
                 State(state.clone()),
-                Extension(sender.clone()),
+                Extension(delivery.clone()),
                 HeaderMap::new(),
                 Json(serde_json::from_value(request).unwrap()),
             )
