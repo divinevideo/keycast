@@ -144,10 +144,11 @@ routes() {
 
 # The migration guard the release helper writes into keycast-migrate.
 guard_script=$(cd "$repo_root/scripts" && python3 -B -c 'import importlib; print(importlib.import_module("cloudrun-release").GUARD)')
+previous_guard_script=$(cd "$repo_root/scripts" && python3 -B -c 'import importlib; print(importlib.import_module("cloudrun-release").PREVIOUS_GUARD)')
 
-# guarded_job IMAGE EXECUTION: keycast-migrate as a release left it.
+# guarded_job IMAGE EXECUTION [GUARD]: keycast-migrate as a release left it.
 guarded_job() {
-	migration_job "$1" | jq --arg guard "$guard_script" --arg name "$2" \
+	migration_job "$1" | jq --arg guard "${3-$guard_script}" --arg name "$2" \
 		'.spec.template.spec.template.spec.containers[0] |= (.command = ["/bin/sh"] | .args = ["-c", $guard, "keycast-migrate-guard", $name])'
 }
 
@@ -488,18 +489,18 @@ expect_service_not_replaced() {
 }
 
 # Nothing private reached the public run log, the summary or the build logs,
-# and the access token reached no command line.
+# and no access token reached a command line or log.
 expect_clean_logs() {
 	local file
 	for file in "$output" "$state/summary" "$state"/builds/*.log; do
 		[[ -e "$file" ]] || continue
-		if grep -Eq 'PRIVATE-DETAIL|SECRET-NAME-PRIVATE' "$file" ||
+		if grep -Eq 'PRIVATE-DETAIL|SECRET-NAME-PRIVATE|fake-iam-db-token' "$file" ||
 			grep -Fq fake-access-token < <(grep -v '^::add-mask::' "$file"); then
-			fail "private detail or the token reached $(basename "$file")"
+			fail "private detail or a token reached $(basename "$file")"
 		fi
 	done
-	if grep -Fq fake-access-token "$state/curl-args.log" "$state/calls.log"; then
-		fail "the access token reached a command line"
+	if grep -Eq 'fake-access-token|fake-iam-db-token' "$state/curl-args.log" "$state/calls.log"; then
+		fail "an access token reached a command line"
 	fi
 }
 
@@ -534,6 +535,7 @@ expect_call "builds list --filter=status:(PENDING QUEUED WORKING) --limit=unlimi
 [[ $(jq -r '.spec.template.spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef.name' "$state/job-put-body.json") == SECRET-NAME-PRIVATE ]] ||
 	fail "the job write dropped the job's database binding"
 [[ $(cat "$state/migrations.log") == "keycast-migrate-$build_id --migrate" ]] || fail "the guarded execution did not run keycast --migrate once"
+[[ $(cat "$state/migrate-pgpassword.log") == fake-iam-db-token ]] || fail "the guarded execution did not export the Cloud SQL IAM token to PGPASSWORD"
 # The service: the rendered copy, written conditionally on the vetted version.
 [[ $(jq -r '.metadata.resourceVersion' "$state/put-body.json") == rv-7 ]] || fail "the service write was not conditional on rv-7"
 [[ $(jq -r '.spec.template.spec.containers[0].image' "$state/put-body.json") == "$image" ]] || fail "the service write is not this digest"
@@ -737,11 +739,84 @@ expect_failure "at step $migrate_step (run-migrations)"
 expect_step "$migrate_step" "did not finish in time"
 [[ ! -e "$state/put-body.json" ]] || fail "the service was written"
 
+case_name="release accepts digest-only execution image refs from Cloud Run"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_RESOLVED_EXECUTION=1
+expect_success
+[[ $(jq -r '.spec.template.spec.containers[0].image' "$state/executions/keycast-migrate-$build_id.json") == "$repository@$build_digest" ]] ||
+	fail "fixture did not produce a digest-only execution image"
+[[ $(cat "$state/migrations.log") == "keycast-migrate-$build_id --migrate" ]] || fail "keycast --migrate did not run"
+[[ $(cat "$state/migrate-pgpassword.log") == fake-iam-db-token ]] || fail "Cloud SQL IAM token was not exported to PGPASSWORD"
+expect_clean_logs
+
+for bad_exec_image in \
+	"$repository@sha256:$(printf '0%.0s' {1..64})" \
+	"elsewhere.example/keycast@$build_digest" \
+	"$repository:other-tag@$build_digest" \
+	"$repository:latest"; do
+	case_name="release rejects mismatched execution image ($bad_exec_image)"
+	new_state "$c1" "$c2"
+	run release "$(forward "$c2" "$c1")" FAKE_EXECUTION_IMAGE="$bad_exec_image"
+	expect_failure "at step $migrate_step (run-migrations)"
+	expect_step "$migrate_step" "did not run this build's image digest"
+	[[ ! -e "$state/put-body.json" ]] || fail "the service was written"
+done
+
 case_name="release does not deploy when the migration ran another digest"
 new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_EXECUTION_IMAGE="$repository:$c2-$build_id@sha256:$(printf '0%.0s' {1..64})"
 expect_failure "at step $migrate_step (run-migrations)"
 expect_step "$migrate_step" "did not run this build's image digest"
+[[ ! -e "$state/put-body.json" ]] || fail "the service was written"
+
+case_name="release upgrades a migration job left with the previous guard"
+new_state "$c1" "$c2"
+guarded_job "$repository:$c1-11111111-1111-4111-8111-111111111111@$(digest_for "$c1")" \
+	keycast-migrate-11111111-1111-4111-8111-111111111111 "$previous_guard_script" >"$state/job.json"
+run release "$(forward "$c2" "$c1")" FAKE_RESOLVED_EXECUTION=1
+expect_success
+[[ $(jq -r '.spec.template.spec.template.spec.containers[0].args[1]' "$state/job.json") == "$guard_script" ]] ||
+	fail "the previous guard was not upgraded to the IAM-auth guard"
+[[ $(cat "$state/migrations.log") == "keycast-migrate-$build_id --migrate" ]] || fail "keycast --migrate did not run"
+[[ $(cat "$state/migrate-pgpassword.log") == fake-iam-db-token ]] || fail "upgraded guard did not export PGPASSWORD"
+expect_clean_logs
+
+case_name="check_execution and guarded_for reject the previous guard"
+output=$(mktemp "$tmp/output.XXXXXX")
+status=0
+(cd "$repo_root/scripts" && python3 -B - "$repository:$c2-$build_id@$build_digest" "$build_digest" "keycast-migrate-$build_id" <<'PY'
+import importlib, sys
+m = importlib.import_module("cloudrun-release")
+image, digest, name = sys.argv[1:4]
+old_container = {"image": image, "command": ["/bin/sh"], "args": ["-c", m.PREVIOUS_GUARD, m.GUARD_ARGV0, name]}
+job = {
+    "metadata": {"name": m.JOB, "resourceVersion": "rv-1", "generation": 4},
+    "spec": {"template": {"spec": {"template": {"spec": {"containers": [old_container]}}}}},
+    "status": {"observedGeneration": 4, "conditions": [{"type": "Ready", "status": "True"}]},
+}
+m.check_job(job)
+assert not m.guarded_for(job, image, name), "guarded_for accepted PREVIOUS_GUARD"
+execution = {
+    "metadata": {"name": name},
+    "spec": {"template": {"spec": {"containers": [{**old_container, "image": f"{m.REPOSITORY}@{digest}"}]}}},
+    "status": {"completionTime": "2026-12-29T00:00:00Z", "conditions": [{"type": "Completed", "status": "True"}]},
+}
+try:
+    m.check_execution(execution, name, image, digest)
+except m.Stop as exc:
+    assert "did not run the migration guard" in str(exc), str(exc)
+else:
+    raise AssertionError("check_execution accepted PREVIOUS_GUARD")
+PY
+) >"$output" 2>&1 || status=$?
+expect_success
+
+case_name="release does not deploy when the metadata token fetch fails"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_METADATA_FAIL=1
+expect_failure "at step $migrate_step (run-migrations)"
+expect_step "$migrate_step" "Migration execution keycast-migrate-$build_id failed"
+[[ ! -s "$state/migrations.log" ]] || fail "keycast --migrate ran without an IAM token"
 [[ ! -e "$state/put-body.json" ]] || fail "the service was written"
 
 case_name="release stops before migrating when an execution starts during the build"
@@ -1558,7 +1633,8 @@ fi
 # ------------------------------------------------------------------- guard
 
 # The guard script itself, under /bin/sh, with only /app/keycast swapped for
-# the stub. Arguments: CLOUD_RUN_EXECUTION value ("-" for unset), then knobs.
+# the stub and fake curl on PATH for the Cloud Run metadata endpoint.
+# Arguments: CLOUD_RUN_EXECUTION value ("-" for unset), then knobs.
 run_guard() {
 	local name=$1
 	shift
@@ -1566,10 +1642,10 @@ run_guard() {
 	output="$state/output"
 	status=0
 	if [[ "$name" == - ]]; then
-		env -i PATH="$PATH" FAKE_STATE="$state" "$@" \
+		env -i PATH="$fixtures:$PATH" FAKE_STATE="$state" "$@" \
 			/bin/sh -c "${guard_script//\/app\/keycast/$fixtures/keycast-stub}" keycast-migrate-guard "keycast-migrate-$build_id" >"$output" 2>&1 || status=$?
 	else
-		env -i PATH="$PATH" FAKE_STATE="$state" CLOUD_RUN_EXECUTION="$name" "$@" \
+		env -i PATH="$fixtures:$PATH" FAKE_STATE="$state" CLOUD_RUN_EXECUTION="$name" "$@" \
 			/bin/sh -c "${guard_script//\/app\/keycast/$fixtures/keycast-stub}" keycast-migrate-guard "keycast-migrate-$build_id" >"$output" 2>&1 || status=$?
 	fi
 }
@@ -1579,10 +1655,29 @@ case_name="guard script runs exactly /app/keycast --migrate and takes no data"
 [[ "$guard_script" == *'exec /app/keycast --migrate' ]] || fail "the guard does not end by exec'ing keycast --migrate"
 [[ "$guard_script" != *keycast-migrate-[0-9a-f]* ]] || fail "the guard script embeds an execution name"
 
-case_name="guard migrates in the execution it names"
+case_name="guard migrates in the execution it names with Cloud SQL IAM token"
 run_guard "keycast-migrate-$build_id"
 expect_success
 [[ $(cat "$state/migrations.log") == "keycast-migrate-$build_id --migrate" ]] || fail "keycast --migrate did not run"
+[[ $(cat "$state/migrate-pgpassword.log") == fake-iam-db-token ]] || fail "PGPASSWORD did not receive the IAM access token"
+if grep -Fq fake-iam-db-token "$output"; then
+	fail "the IAM access token leaked to guard output"
+fi
+
+case_name="guard parses spaced JSON access_token from metadata server"
+run_guard "keycast-migrate-$build_id" 'FAKE_METADATA_BODY={"access_token": "spaced-iam-token", "expires_in": 3599}'
+expect_success
+[[ $(cat "$state/migrate-pgpassword.log") == spaced-iam-token ]] || fail "PGPASSWORD did not parse spaced JSON access_token"
+
+case_name="guard fails closed when metadata server returns an error"
+run_guard "keycast-migrate-$build_id" FAKE_METADATA_FAIL=1
+expect_failure "failed to obtain Cloud SQL IAM access token"
+[[ ! -e "$state/migrations.log" ]] || fail "keycast --migrate ran when metadata fetch failed"
+
+case_name="guard fails closed when metadata response has no access_token"
+run_guard "keycast-migrate-$build_id" 'FAKE_METADATA_BODY={"expires_in":3599}'
+expect_failure "failed to obtain Cloud SQL IAM access token"
+[[ ! -e "$state/migrations.log" ]] || fail "keycast --migrate ran with empty PGPASSWORD"
 
 case_name="guard passes keycast's failure through"
 run_guard "keycast-migrate-$build_id" FAKE_MIGRATE_EXIT=3
@@ -1592,6 +1687,7 @@ while IFS='|' read -r case_name name; do
 	run_guard "$name"
 	expect_failure "refusing to migrate"
 	[[ ! -e "$state/migrations.log" ]] || fail "keycast --migrate ran"
+	[[ ! -e "$state/metadata-curl.log" ]] || fail "unauthorized execution contacted metadata server"
 done <<CASES
 guard refuses another execution|keycast-migrate-legacy123
 guard refuses a longer name|keycast-migrate-$build_id-x

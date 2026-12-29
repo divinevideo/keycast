@@ -90,7 +90,27 @@ SUBMIT_PASSTHROUGH = ("--async", "--format=value(id)")
 # Any other execution of the job, such as `gcloud run jobs execute` from an
 # older pipeline, fails without migrating. The script is fixed text: the
 # expected name is passed as an argument, never interpolated into it.
+#
+# keycast-migrate authenticates to Cloud SQL via IAM (DATABASE_URL has no
+# password), so the guard fetches the service account's OAuth2 access token
+# from the Cloud Run metadata server into PGPASSWORD before exec'ing keycast.
 GUARD = (
+    'if [ -z "${CLOUD_RUN_EXECUTION:-}" ] || [ "$CLOUD_RUN_EXECUTION" != "$1" ]; then '
+    'echo "keycast-migrate: this execution was not started by the release that pinned the job;'
+    ' refusing to migrate. Release with bun run deploy from a current checkout." >&2; exit 1; fi; '
+    'PGPASSWORD=$(curl -fsS --max-time 15 -H "Metadata-Flavor: Google" '
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token '
+    "| sed -n 's/.*\"access_token\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p'); "
+    'if [ -z "$PGPASSWORD" ]; then '
+    'echo "keycast-migrate: failed to obtain Cloud SQL IAM access token." >&2; exit 1; fi; '
+    "export PGPASSWORD; "
+    "exec /app/keycast --migrate"
+)
+# Previous guard installed before Cloud SQL IAM token fetch was restored.
+# Accepted on an existing job by check_job() so the next release upgrades the
+# live job without manual reconciliation; never installed or accepted on a new
+# execution.
+PREVIOUS_GUARD = (
     'if [ -z "${CLOUD_RUN_EXECUTION:-}" ] || [ "$CLOUD_RUN_EXECUTION" != "$1" ]; then '
     'echo "keycast-migrate: this execution was not started by the release that pinned the job;'
     ' refusing to migrate. Release with bun run deploy from a current checkout." >&2; exit 1; fi; '
@@ -228,13 +248,14 @@ def guard_command(name):
     return ["/bin/sh"], ["-c", GUARD, GUARD_ARGV0, name]
 
 
-def runs_guard(container, name_re=None, name=None):
+def runs_guard(container, name_re=None, name=None, allow_previous=False):
     """True when the container runs the guard for name (or any release
     execution name) and does not set CLOUD_RUN_EXECUTION itself."""
     args = container.get("args")
     if container.get("command") != ["/bin/sh"] or not isinstance(args, list) or len(args) != 4:
         return False
-    if args[:3] != ["-c", GUARD, GUARD_ARGV0] or sets_execution_name(container):
+    accepted = (GUARD, PREVIOUS_GUARD) if allow_previous else (GUARD,)
+    if args[0] != "-c" or args[1] not in accepted or args[2] != GUARD_ARGV0 or sets_execution_name(container):
         return False
     return args[3] == name if name else bool(isinstance(args[3], str) and name_re.fullmatch(args[3]))
 
@@ -324,8 +345,9 @@ def check_job(job):
         raise Stop("The migration job sets CLOUD_RUN_EXECUTION itself. Remove it by hand.")
     # Before the first release the job runs :latest with whatever command it
     # had; the release replaces that command. After it, the job must still be
-    # as a release left it.
-    if not image.endswith(":latest") and not runs_guard(containers[0], name_re=EXECUTION_RE):
+    # as a release left it (including an earlier release's guard, which Phase 1
+    # upgrades to GUARD before running).
+    if not image.endswith(":latest") and not runs_guard(containers[0], name_re=EXECUTION_RE, allow_previous=True):
         raise Stop("The migration job is pinned but does not run the migration guard. Reconcile it by hand.")
 
 
@@ -447,11 +469,17 @@ def wait_for_job(generation, image, name):
         time.sleep(seconds("JOB_POLL_SECONDS", 2))
 
 
-def check_execution(execution, name, image):
-    """Fails unless the execution ran the guard for itself on exactly image,
-    and finished successfully."""
+def check_execution(execution, name, image, digest):
+    """Fails unless the execution ran the guard for itself on this build's
+    image digest, and finished successfully. Cloud Run Job Executions resolve
+    the container image to repository@digest, so both tag@digest and
+    repository@digest are accepted."""
     containers = dig(execution, "spec", "template", "spec", "containers")
-    if not isinstance(containers, list) or len(containers) != 1 or dig(containers, 0, "image") != image:
+    if (
+        not isinstance(containers, list)
+        or len(containers) != 1
+        or dig(containers, 0, "image") not in (image, f"{REPOSITORY}@{digest}")
+    ):
         raise Stop(
             f"Migration execution {name} did not run this build's image digest. The schema may have changed."
         )
@@ -660,7 +688,7 @@ def load_plan(argv):
 
 def migrate(argv):
     planned = load_plan(argv)
-    image, build_id = planned["image"], planned["build_id"]
+    image, digest, build_id = planned["image"], planned["digest"], planned["build_id"]
     name = execution_name(build_id)
 
     check_service(read_service(), planned["resource_version"])
@@ -724,8 +752,8 @@ def migrate(argv):
         if time.monotonic() >= deadline:
             raise Stop(f"Migration execution {name} did not finish in time. It may still be running.")
         time.sleep(seconds("MIGRATION_POLL_SECONDS", 10))
-    check_execution(execution, name, image)
-    note(f"Migration execution {name} succeeded on {planned['digest']}.")
+    check_execution(execution, name, image, digest)
+    note(f"Migration execution {name} succeeded on {digest}.")
 
 
 # ------------------------------------------------------------------ deploy
@@ -739,7 +767,7 @@ def deploy(argv):
     execution = read_execution(name)
     if execution is None or not dig(execution, "status", "completionTime"):
         raise Stop(f"Migration execution {name} has not finished. The service was not changed.")
-    check_execution(execution, name, image)
+    check_execution(execution, name, image, digest)
 
     code, response = conditional_put(
         f"serving.knative.dev/v1/namespaces/{PROJECT}/services/{SERVICE}", planned["service"]

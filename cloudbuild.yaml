@@ -80,9 +80,9 @@ steps:
   # resource version and that no other keycast build is pending, queued or
   # working. If keycast-migrate is not yet guarded for this build, a PUT
   # conditional on the job's resource version sets its image to this build's
-  # tag@digest and its command to a fixed /bin/sh guard that runs
-  # `/app/keycast --migrate` only when CLOUD_RUN_EXECUTION is
-  # keycast-migrate-<build id>, and starts nothing; env, secrets, identity and
+  # tag@digest and its command to a fixed /bin/sh guard that fetches the Cloud
+  # SQL IAM access token into PGPASSWORD and runs `/app/keycast --migrate` only
+  # when CLOUD_RUN_EXECUTION is keycast-migrate-<build id>, and starts nothing; env, secrets, identity and
   # network stay as they are. Once Cloud Run reports that guard ready, the
   # step rechecks builds, executions, the service and the job, then a second
   # conditional PUT on that same job version sets only runExecutionToken,

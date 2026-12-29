@@ -12,4 +12,6 @@ mapfile -t argv < <(jq -r --arg stub "$fixtures/keycast-stub" \
 ((${#argv[@]} > 0)) || exit 127
 mapfile -t job_env < <(jq -r '.env // [] | .[] | select(.value != null) | "\(.name)=\(.value)"' <<<"$container")
 exec env -i PATH="$PATH" FAKE_STATE="${FAKE_STATE:?}" FAKE_MIGRATE_EXIT="${FAKE_MIGRATE_EXIT:-0}" \
+	FAKE_METADATA_FAIL="${FAKE_METADATA_FAIL:-}" \
+	${FAKE_METADATA_BODY+FAKE_METADATA_BODY="$FAKE_METADATA_BODY"} \
 	"${job_env[@]}" CLOUD_RUN_EXECUTION="$2" "${argv[@]}"

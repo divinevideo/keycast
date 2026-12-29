@@ -32,8 +32,12 @@
 #   FAKE_TAGS_LOST        1: tagged routes vanish from the deployed service
 #   FAKE_EXECUTION        run (default: the container runs) | failed | pending
 #   FAKE_EXECUTION_IMAGE  image the started execution reports it ran
+#   FAKE_RESOLVED_EXECUTION  1: the execution resolves its container image to
+#                         repository@digest, as Cloud Run Job Executions do
 #   FAKE_EXECUTION_TAMPER 1: the execution runs and reports a no-op command
 #   FAKE_MIGRATE_EXIT     exit status of the stand-in for /app/keycast
+#   FAKE_METADATA_FAIL    1: metadata token endpoint returns an HTTP error
+#   FAKE_METADATA_BODY    custom response body from the metadata token endpoint
 set -euo pipefail
 
 state=${FAKE_STATE:?}
@@ -44,6 +48,7 @@ method=GET
 body=""
 output=/dev/null
 config=""
+metadata_flavor=""
 url=${!#}
 while (($# > 0)); do
 	case "$1" in
@@ -51,11 +56,29 @@ while (($# > 0)); do
 	--data-binary) body=${2#@} ;;
 	--output) output=$2 ;;
 	--config) config=$2 ;;
+	-H | --header)
+		if [[ "$2" == "Metadata-Flavor: Google" ]]; then
+			metadata_flavor=Google
+		fi
+		;;
 	esac
 	shift
 done
 
 if [[ "$method" != PUT ]]; then
+	if [[ "$url" == "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" ]]; then
+		printf '%s\n' "$url" >>"$state/metadata-curl.log"
+		if [[ "$metadata_flavor" != Google ]]; then
+			echo "fake curl: missing Metadata-Flavor: Google header" >&2
+			exit 22
+		fi
+		if [[ "${FAKE_METADATA_FAIL:-}" == 1 ]]; then
+			echo "curl: (22) The requested URL returned error: 500" >&2
+			exit 22
+		fi
+		printf '%s' "${FAKE_METADATA_BODY-{\"access_token\":\"fake-iam-db-token\",\"expires_in\":3599,\"token_type\":\"Bearer\"}}"
+		exit 0
+	fi
 	printf '%s\n' "$url" >>"$state/curl.log"
 	printf '%s' "${FAKE_SMOKE_STATUS:-200}"
 	exit 0
@@ -94,10 +117,13 @@ start_execution() {
 	pending) done_at="" completed=Unknown ;;
 	*) "$fixtures/run-job-container" "$job" "$name" || completed=False ;;
 	esac
-	jq --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-}" --arg finished "$done_at" --arg completed "$completed" '{
+	jq --arg name "$name" --arg image "${FAKE_EXECUTION_IMAGE:-}" --arg resolved "${FAKE_RESOLVED_EXECUTION:-}" \
+		--arg finished "$done_at" --arg completed "$completed" '{
 		metadata: {name: $name},
 		spec: {template: {spec: {containers: [.spec.template.spec.template.spec.containers[0]
-			| if $image == "" then . else .image = $image end]}}},
+			| if $image != "" then .image = $image
+				elif $resolved == "1" then .image = ((.image | split(":")[0]) + "@" + (.image | split("@")[1]))
+				else . end]}}},
 		status: ({conditions: [{type: "Completed", status: $completed}]}
 			+ (if $finished == "" then {} else {completionTime: $finished} end))
 	}' "$job" >"$state/executions/$name.json"
