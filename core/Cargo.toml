@@ -56,7 +56,11 @@ subtle = "2.5"
 bech32 = "0.11"
 idna = "=1.1.0"
 chrono-tz = "=0.10.4"
-unicode-segmentation = "1.12"
+# Challenge title and relay URL limits are audited against these exact
+# Unicode 17 / UTS #46 data versions (docs/challenge-signing-policy.md).
+# Moving either changes which events Keycast signs and needs a re-audit.
+unicode-segmentation = "=1.13.2"
+url = "=2.5.8"
 regex = "1"
 
 [dev-dependencies]
