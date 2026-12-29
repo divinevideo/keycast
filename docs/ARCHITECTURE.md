@@ -516,6 +516,18 @@ signing_activity (audit log)
 Every permission must allow an event, so a policy's allowed kinds go in one
 permission: two `allowed_kinds` permissions would only allow kinds on both lists.
 
+`allowed_kinds` limits signing only. Encryption and decryption stay allowed, so an app
+limited to a few kinds can still read private messages. Add `"deny_decrypt": true` to
+refuse all decryption. For example, this lets an app send private messages and post
+comments without being able to read the inbox:
+
+```json
+{"allowed_kinds": [13, 1111], "deny_decrypt": true}
+```
+
+Releases without `deny_decrypt` support ignore it and allow decryption. Don't add it to a
+stored permission until every serving revision supports it.
+
 Request to sign kind 9734 (zap) → ❌ Denied
 
 ---

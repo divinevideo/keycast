@@ -72,6 +72,8 @@ async fn stage_one_team_policy_creation_rejects_held_permissions_atomically() {
     for permissions in [
         json!([{"identifier":"challenge_actions","config":{}}]),
         json!([known.clone(),{"identifier":"challenge_actions","config":{}}]),
+        json!([known.clone(),{"identifier":"allowed_kinds","config":{"allowed_kinds":[13],"deny_decrypt":true}}]),
+        json!([{"identifier":"allowed_kinds","config":[[13],true]}]),
     ] {
         let before = row_counts(&pool).await;
         let result = create(&pool, team, &pubkey, permissions).await;

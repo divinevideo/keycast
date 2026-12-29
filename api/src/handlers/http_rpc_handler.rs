@@ -689,9 +689,8 @@ impl HttpRpcHandler {
         .await
         .map_err(|_| UnwrapError::Internal)??;
 
-        // Enforce decrypt policy on the authenticated inner sender. Only
-        // `encrypt_to_self` actually denies decrypt today; DM authorizations
-        // have no policy (full access) and pass through.
+        // Enforce decrypt policy on the authenticated inner sender. An
+        // authorization with no policy (full access) passes through.
         self.validate_decrypt_permission(&unwrapped.rumor.content, &unwrapped.sender)
             .map_err(|_| UnwrapError::PermissionDenied)?;
 
@@ -886,6 +885,69 @@ mod tests {
         }
         .to_custom_permission()
         .expect("decrypt_only test permission")
+    }
+
+    fn send_only_permission() -> Box<dyn CustomPermission> {
+        use keycast_core::types::permission::{JsonConfig, Permission};
+
+        let now = Utc::now();
+        Permission {
+            id: 1,
+            identifier: "allowed_kinds".to_string(),
+            config: JsonConfig(serde_json::json!({
+                "allowed_kinds": [13, 1111],
+                "deny_decrypt": true,
+            })),
+            created_at: now,
+            updated_at: now,
+        }
+        .to_custom_permission()
+        .expect("send-only test permission")
+    }
+
+    /// An app limited to sending gets no plaintext from any HTTP decryption method,
+    /// even for messages the account's key really can open.
+    #[tokio::test]
+    async fn deny_decrypt_blocks_every_decryption_method_but_not_sending() {
+        let handler =
+            create_test_handler_with_permissions(None, None, vec![send_only_permission()]);
+        let us = handler.public_key();
+        let other = Keys::generate();
+        let sender = other.public_key();
+
+        let nip44 = nostr_sdk::nips::nip44::encrypt(
+            other.secret_key(),
+            &us,
+            "secret",
+            nostr_sdk::nips::nip44::Version::V2,
+        )
+        .unwrap();
+        assert!(matches!(
+            handler.nip44_decrypt(&sender, &nip44).await,
+            Err(HandlerError::PermissionDenied)
+        ));
+
+        let nip04 = nip04::encrypt(other.secret_key(), &us, "secret").unwrap();
+        assert!(matches!(
+            handler.nip04_decrypt(&sender, &nip04).await,
+            Err(HandlerError::PermissionDenied)
+        ));
+
+        let sender_handler = create_test_handler(None, None);
+        let rumor = |author| {
+            nostr_sdk::EventBuilder::new(Kind::PrivateDirectMessage, "secret").build(author)
+        };
+        let wrap = sender_handler
+            .nip17_wrap(rumor(sender_handler.public_key()), &us)
+            .await
+            .unwrap();
+        assert!(matches!(
+            handler.nip17_unwrap(wrap).await,
+            Err(UnwrapError::PermissionDenied)
+        ));
+
+        handler.nip17_wrap(rumor(us), &sender).await.unwrap();
+        handler.nip44_encrypt(&sender, "hello").await.unwrap();
     }
 
     fn creator_binding_payload(pubkey: PublicKey) -> Vec<u8> {
