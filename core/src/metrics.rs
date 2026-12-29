@@ -1658,6 +1658,7 @@ fn normalize_email_template(template: &str) -> &'static str {
 fn normalize_email_delivery_purpose(purpose: &str) -> &'static str {
     match purpose {
         "password_reset" => "password_reset",
+        "registration_verification" => "registration_verification",
         "verification" => "verification",
         "email_change" => "email_change",
         "email_change_new" => "email_change_new",

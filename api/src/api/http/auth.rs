@@ -1,7 +1,6 @@
 // ABOUTME: Personal authentication handlers for email/password registration and login
 // ABOUTME: Implements UCAN-based authentication and NIP-46 bunker URL generation
 
-use crate::email_service::EmailSender;
 use axum::{
     extract::{Extension, Query, State},
     http::{HeaderMap, StatusCode},
@@ -11,7 +10,6 @@ use axum::{
 use bcrypt::DEFAULT_COST;
 use chrono::{Duration, Utc};
 use secrecy::{ExposeSecret, SecretString};
-use std::sync::Arc;
 
 use super::admin::is_full_admin;
 use crate::api::extractors::UcanAuth;
@@ -1204,13 +1202,14 @@ async fn nostr_auth_login(
 pub async fn register(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
-    axum::Extension(email_sender): axum::Extension<Arc<dyn EmailSender>>,
-    _headers: HeaderMap,
+    Extension(email_delivery): Extension<EmailDeliveryService>,
+    headers: HeaderMap,
     Json(mut req): Json<RegisterRequest>,
 ) -> Result<impl axum::response::IntoResponse, AuthError> {
     let pool = &auth_state.state.db;
     let key_manager = auth_state.state.key_manager.as_ref();
     let tenant_id = tenant.0.id;
+    let endpoint = "/api/auth/register";
 
     req.email = normalize_registration_email(&req.email).map_err(|_| AuthError::InvalidEmail)?;
     validate_new_password(&req.password).map_err(AuthError::WeakPassword)?;
@@ -1233,22 +1232,6 @@ pub async fn register(
         return Err(AuthError::EmailAlreadyExists);
     }
 
-    let password_hash = auth_state
-        .state
-        .bcrypt
-        .hash(
-            BcryptWorkload::Signup,
-            SecretString::from(req.password.clone()),
-            DEFAULT_COST,
-        )
-        .await
-        .map_err(bcrypt_auth_error)?;
-
-    // Generate email verification token
-    // Email uniqueness is enforced by idx_users_email_tenant constraint
-    let verification_token = generate_secure_token();
-    let verification_expires = Utc::now() + Duration::hours(EMAIL_VERIFICATION_EXPIRY_HOURS);
-
     // Use provided nsec or generate new Nostr keypair
     let keys = if let Some(ref nsec_str) = req.nsec {
         tracing::info!(
@@ -1265,14 +1248,23 @@ pub async fn register(
 
     let public_key = keys.public_key();
     let secret_key = keys.secret_key();
+    let pubkey_hex = public_key.to_hex();
 
     // Check if this public key is already registered in this tenant (for BYOK case)
-    if req.nsec.is_some() {
-        let user_repo = UserRepository::new(pool.clone());
-        if user_repo.exists(&public_key.to_hex(), tenant_id).await? {
-            return Err(AuthError::DuplicateKey);
-        }
+    if req.nsec.is_some() && user_repo.exists(&pubkey_hex, tenant_id).await? {
+        return Err(AuthError::DuplicateKey);
     }
+
+    let password_hash = auth_state
+        .state
+        .bcrypt
+        .hash(
+            BcryptWorkload::Signup,
+            SecretString::from(req.password.clone()),
+            DEFAULT_COST,
+        )
+        .await
+        .map_err(bcrypt_auth_error)?;
 
     // Encrypt the secret key (as raw bytes)
     let secret_bytes = secret_key.to_secret_bytes();
@@ -1281,11 +1273,66 @@ pub async fn register(
         .await
         .map_err(|e| AuthError::Encryption(e.to_string()))?;
 
+    // Admit before persisting the account/verification token or executing the provider call.
+    // Reserving after password hashing and KMS encryption keeps global provider capacity
+    // bounded to persistence and delivery instead of CPU/KMS latency.
+    // Registration uses its own destination purpose (`RegistrationVerification`) so anonymous
+    // resend-verification traffic cannot exhaust a new address's registration cooldown and a
+    // failed initial send can still be retried immediately via resend-verification.
+    let source = email_delivery.coarse_source(&headers);
+    let reservation = match email_delivery
+        .admit(EmailAdmissionRequest {
+            tenant_id,
+            purpose: EmailDeliveryPurpose::RegistrationVerification,
+            destinations: &[&req.email],
+            account: None,
+            source: source.as_deref(),
+            delivery_slots: 1,
+        })
+        .await
+    {
+        Ok(reservation) => reservation,
+        Err(denied) => {
+            if email_delivery
+                .should_record_anonymous_suppression(
+                    tenant_id,
+                    EmailDeliveryPurpose::RegistrationVerification,
+                    &req.email,
+                    denied.reason,
+                )
+                .await
+            {
+                record_email_delivery_event_with_status(
+                    pool,
+                    &headers,
+                    tenant_id,
+                    endpoint,
+                    EmailDeliveryPurpose::RegistrationVerification,
+                    "suppressed",
+                    Some(denied.reason.as_str()),
+                    StatusCode::SERVICE_UNAVAILABLE.as_u16() as i32,
+                    None,
+                )
+                .await;
+            }
+            return Err(AuthError::ServiceUnavailable {
+                message: "Verification email delivery is temporarily unavailable. Please try again shortly."
+                    .to_string(),
+                retry_after: Some(email_delivery.retry_after_seconds(denied.reason)),
+            });
+        }
+    };
+
+    // Generate email verification token
+    // Email uniqueness is enforced by idx_users_email_tenant constraint
+    let verification_token = generate_secure_token();
+    let verification_expires = Utc::now() + Duration::hours(EMAIL_VERIFICATION_EXPIRY_HOURS);
+
     // Register user with personal key in a single transaction.
     // Returns Err(RepositoryError::Duplicate) if email already exists, which maps to AuthError::EmailAlreadyExists
-    user_repo
+    if let Err(error) = user_repo
         .register_with_personal_key(
-            &public_key.to_hex(),
+            &pubkey_hex,
             tenant_id,
             &req.email,
             &password_hash,
@@ -1293,20 +1340,59 @@ pub async fn register(
             verification_expires,
             &encrypted_secret,
         )
-        .await?;
+        .await
+    {
+        reservation.release().await;
+        return Err(error.into());
+    }
 
     // Track successful registration
     METRICS.inc_registration();
 
-    // Send verification email (required - user must verify before login)
-    if let Err(e) = email_sender
-        .send_verification_email(&req.email, &verification_token, None)
-        .await
-    {
-        tracing::error!("Failed to send verification email to {}: {}", req.email, e);
-        // Continue even if email fails - user can resend later
-    } else {
-        tracing::info!("Sent verification email to {}", req.email);
+    record_email_delivery_event(
+        pool,
+        &headers,
+        tenant_id,
+        endpoint,
+        EmailDeliveryPurpose::RegistrationVerification,
+        "admitted",
+        None,
+        Some(&pubkey_hex),
+    )
+    .await;
+
+    // Run the bounded provider send, reservation release, and provider audit in a spawned task
+    // that we await so a client disconnect mid-send cannot drop the committed account's email
+    // delivery or leak the provider capacity reservation.
+    let send_pool = pool.clone();
+    let send_headers = headers.clone();
+    let send_email = req.email.clone();
+    let send_pubkey = pubkey_hex.clone();
+    let delivery_task = tokio::spawn(keycast_core::panic_scope::propagate(async move {
+        let provider_outcome = email_delivery
+            .send_registration_verification(&send_email, &verification_token)
+            .await;
+        reservation.release().await;
+        record_provider_event(
+            &send_pool,
+            &send_headers,
+            tenant_id,
+            endpoint,
+            EmailDeliveryPurpose::RegistrationVerification,
+            &provider_outcome,
+            Some(&send_pubkey),
+        )
+        .await;
+        if let Err(e) = &provider_outcome {
+            METRICS.inc_auth_email_send_failure("verification");
+            tracing::error!("Failed to send verification email to {}: {}", send_email, e);
+            // Continue even if email fails - user can resend later
+        } else {
+            tracing::info!("Sent verification email to {}", send_email);
+        }
+    }));
+    if let Err(join_err) = delivery_task.await {
+        tracing::error!("Verification email delivery task failed: {}", join_err);
     }
 
     tracing::info!(
@@ -1322,7 +1408,7 @@ pub async fn register(
         axum::http::StatusCode::OK,
         axum::Json(AuthResponse {
             success: true,
-            pubkey: public_key.to_hex(),
+            pubkey: pubkey_hex,
             verification_required: Some(true),
             email: Some(req.email.clone()),
         }),
@@ -4877,6 +4963,32 @@ async fn record_email_delivery_event(
     reason_code: Option<&str>,
     pubkey: Option<&str>,
 ) {
+    record_email_delivery_event_with_status(
+        pool,
+        headers,
+        tenant_id,
+        endpoint,
+        purpose,
+        outcome,
+        reason_code,
+        200,
+        pubkey,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_email_delivery_event_with_status(
+    pool: &PgPool,
+    headers: &HeaderMap,
+    tenant_id: i64,
+    endpoint: &'static str,
+    purpose: EmailDeliveryPurpose,
+    outcome: &'static str,
+    reason_code: Option<&str>,
+    http_status: i32,
+    pubkey: Option<&str>,
+) {
     super::auth_observability::record_auth_event_and_log(
         pool,
         headers,
@@ -4887,7 +4999,7 @@ async fn record_email_delivery_event(
             event_type: "email_delivery",
             outcome,
             reason_code,
-            http_status: 200,
+            http_status,
             email: None,
             pubkey,
             client_id: None,
@@ -6406,8 +6518,8 @@ mod tests {
         let registration = tokio::spawn(super::register(
             create_unit_test_tenant(),
             State(auth_state),
-            axum::Extension(std::sync::Arc::new(
-                crate::email_service::DevEmailSender::new(),
+            axum::Extension(super::EmailDeliveryService::unrestricted_for_tests(
+                std::sync::Arc::new(crate::email_service::DevEmailSender::new()),
             )),
             HeaderMap::new(),
             Json(super::RegisterRequest {
@@ -6461,8 +6573,8 @@ mod tests {
         let result = super::register(
             create_unit_test_tenant(),
             State(auth_state),
-            axum::Extension(std::sync::Arc::new(
-                crate::email_service::DevEmailSender::new(),
+            axum::Extension(super::EmailDeliveryService::unrestricted_for_tests(
+                std::sync::Arc::new(crate::email_service::DevEmailSender::new()),
             )),
             HeaderMap::new(),
             Json(super::RegisterRequest {
@@ -6636,8 +6748,8 @@ mod tests {
         let response = match super::register(
             create_unit_test_tenant(),
             axum::extract::State(create_lazy_auth_state()),
-            axum::Extension(std::sync::Arc::new(
-                crate::email_service::DevEmailSender::new(),
+            axum::Extension(super::EmailDeliveryService::unrestricted_for_tests(
+                std::sync::Arc::new(crate::email_service::DevEmailSender::new()),
             )),
             axum::http::HeaderMap::new(),
             axum::Json(super::RegisterRequest {
