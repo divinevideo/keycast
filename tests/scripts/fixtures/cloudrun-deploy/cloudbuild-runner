@@ -19,6 +19,9 @@
 #   FAKE_LEGACY_BUILD_BEFORE_MIGRATE
 #                           1: a build from an older pipeline is queued after
 #                           the plan step and before run-migrations
+#   FAKE_ROLLOUT_BEFORE_MIGRATE
+#                           1: a competing rollout lands after the plan step
+#                           and before run-migrations
 set -euo pipefail
 
 state=${FAKE_STATE:?}
@@ -96,6 +99,22 @@ for ((i = 0; i < count; i++)); do
 				images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' \
 				"$state/ongoing.json" >"$state/ongoing.tmp"
 			mv "$state/ongoing.tmp" "$state/ongoing.json"
+		fi
+		if [[ $(jq -r .id <<<"$step") == run-migrations && "${FAKE_ROLLOUT_BEFORE_MIGRATE:-}" == 1 ]]; then
+			jq -n --arg image "$repository:$commit-competing-build" '{
+				metadata: {name: "keycast-00009-competing", creationTimestamp: "2026-12-09T00:00:00Z"},
+				spec: {containers: [{image: $image}]},
+				status: {imageDigest: ("us-central1-docker.pkg.dev/openvine-co/docker/keycast@sha256:" + ("9" * 64)),
+					conditions: [{type: "Ready", status: "True"}]}}' >"$state/revisions/keycast-00009-competing.json"
+			jq --arg image "$repository:$commit-competing-build" '
+				.metadata.generation += 1 | .metadata.resourceVersion = "rv-\(.metadata.generation)"
+				| .spec.template.spec.containers[0].image = $image
+				| .status.observedGeneration = .metadata.generation
+				| .status.latestCreatedRevisionName = "keycast-00009-competing"
+				| .status.latestReadyRevisionName = "keycast-00009-competing"
+				| .status.traffic = [{revisionName: "keycast-00009-competing", percent: 100, latestRevision: true}]' \
+				"$state/service.json" >"$state/service.tmp"
+			mv "$state/service.tmp" "$state/service.json"
 		fi
 		# Run against the host python3 in local tests; Cloud Build uses the
 		# Cloud SDK container's bundled interpreter path above.

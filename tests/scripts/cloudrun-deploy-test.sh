@@ -657,9 +657,17 @@ expect_step "$plan_step" "The service changed after its resource version was cap
 expect_no_migration
 expect_service_not_replaced
 
-case_name="release stops before migrating when the service changes after the plan"
+case_name="release stops in plan when the service changes during dry-run"
 new_state "$c1" "$c2"
 run release "$(forward "$c2" "$c1")" FAKE_ROLLOUT_DURING_DRY_RUN=1
+expect_failure "at step $plan_step"
+expect_step "$plan_step" "The service changed after its resource version was captured"
+expect_no_migration
+expect_service_not_replaced
+
+case_name="release stops before migrating when the service changes after the plan"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_ROLLOUT_BEFORE_MIGRATE=1
 expect_failure "at step $migrate_step (run-migrations)"
 expect_step "$migrate_step" "The service changed after its resource version was captured"
 expect_no_migration
@@ -807,6 +815,29 @@ run release "$(forward "$c2" "$c1")"
 expect_failure "The migration job is pinned but does not run the migration guard"
 expect_untouched
 
+case_name="release preserves captured resource version when dry-run omits resourceVersion"
+new_state "$c1" "$c2"
+run release "$(forward "$c2" "$c1")" FAKE_DRY_RUN=no-rv
+expect_success
+[[ $(jq -r '.metadata.resourceVersion' "$state/put-body.json") == rv-7 ]] || fail "the service write was not conditional on rv-7"
+expect_clean_logs
+
+case_name="load_plan still rejects a tampered plan whose service resourceVersion moved"
+new_state "$c1" "$c2"
+jq --arg tag "$repository:$c2-$build_id" --arg digest "$build_digest" '{($tag): $digest}' -n >"$state/registry.json"
+status=0
+(cd "$state/source" && env -i PATH="$fixtures:$PATH" FAKE_STATE="$state" python3 scripts/cloudrun-release.py plan \
+	--project=openvine-co "--commit=$c2" "--build-id=$build_id" --expected-resource-version=rv-7 -- --port=3000) >"$output" 2>&1 || status=$?
+expect_success
+[[ $(jq -r '.service.metadata.resourceVersion' "$state/source/.keycast-release/plan.json") == rv-7 ]] ||
+	fail "plan.json did not pin expected resourceVersion rv-7"
+jq '.service.metadata.resourceVersion = "rv-tampered"' "$state/source/.keycast-release/plan.json" >"$state/plan.tmp"
+mv "$state/plan.tmp" "$state/source/.keycast-release/plan.json"
+status=0
+(cd "$state/source" && env -i PATH="$fixtures:$PATH" FAKE_STATE="$state" python3 scripts/cloudrun-release.py deploy \
+	--project=openvine-co "--commit=$c2" "--build-id=$build_id" --expected-resource-version=rv-7) >"$output" 2>&1 || status=$?
+expect_failure "The service changed after its resource version was captured"
+
 while IFS='|' read -r case_name mode message; do
 	new_state "$c1" "$c2"
 	run release "$(forward "$c2" "$c1")" FAKE_DRY_RUN="$mode"
@@ -815,7 +846,6 @@ while IFS='|' read -r case_name mode message; do
 	expect_no_migration
 	expect_service_not_replaced
 done <<'CASES'
-release stops when the rendered service has no resource version|no-rv|The rendered service has no usable resource version
 release stops when the rendered service is another service|other-name|The rendered service is not keycast
 release stops when the rendered service runs another image|other-image|does not run this build's image digest alone
 release stops when the rendered service splits traffic|split|would change the service's traffic

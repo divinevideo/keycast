@@ -207,11 +207,13 @@ case "$1 $2" in
 	[[ "$3 ${4:-}" == "deploy keycast" && " $* " == *" --dry-run "* ]] || unexpected "$@"
 	printf '%s\n' "${@:5}" >"$state/dry-run-args"
 	image=$(flag --image "$@")
-	# Like the server's dry run: the service as it would be, with the read
-	# resource version, its traffic as requested now, and its status.
+	# Like the server's dry run: the service as it would be, with a simulated
+	# post-mutation resource version (different from the live pre-mutation
+	# resourceVersion), its traffic as requested now, and its status.
 	jq --arg image "$image" --arg mode "${FAKE_DRY_RUN:-}" '
 		.spec.template.spec.containers[0].image = $image
 		| .spec.template.metadata.annotations["client.knative.dev/user-image"] = $image
+		| .metadata.resourceVersion = "rv-dry-run-\(.metadata.generation + 1)"
 		| if $mode == "no-rv" then del(.metadata.resourceVersion)
 			elif $mode == "other-name" then .metadata.name = "other"
 			elif $mode == "other-image" then .spec.template.spec.containers[0].image = "elsewhere.example/keycast:x"
