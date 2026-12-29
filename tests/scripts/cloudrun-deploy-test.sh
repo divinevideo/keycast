@@ -1496,14 +1496,15 @@ case_name="cloudbuild.yaml plans and migrates before it moves :latest, then depl
 # shellcheck disable=SC2016
 steps=$(bun -e 'console.log(JSON.stringify(Bun.YAML.parse(await Bun.file(process.argv[1]).text())))' "$repo_root/cloudbuild.yaml")
 [[ $(jq -r '.substitutions._SERVICE_RESOURCE_VERSION' <<<"$steps") == "" ]] || fail "_SERVICE_RESOURCE_VERSION has a default"
-[[ $(jq -c '[.steps[] | if .entrypoint == "python3" then "\(.id):\(.args[1])" elif .entrypoint == "bash" then "smoke"
+cloud_sdk_python='/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3'
+[[ $(jq -c --arg py "$cloud_sdk_python" '[.steps[] | if .entrypoint == $py then "\(.id):\(.args[1])" elif .entrypoint == "bash" then "smoke"
 	elif .args[0] == "push" and (.args[1] | endswith(":latest")) then "push-latest" else .args[0] end]' <<<"$steps") == \
 	'["build","push","plan:plan","run-migrations:migrate","push-latest","deploy:deploy","smoke"]' ]] ||
 	fail "cloudbuild.yaml steps are not build, push, plan, run-migrations, push :latest, deploy, smoke"
-[[ $(jq -c '[.steps[] | select(.entrypoint == "python3") | .args[0:1] + .args[2:6]] | unique' <<<"$steps") == \
+[[ $(jq -c --arg py "$cloud_sdk_python" '[.steps[] | select(.entrypoint == $py) | .args[0:1] + .args[2:6]] | unique' <<<"$steps") == \
 	'[["scripts/cloudrun-release.py","--project=${PROJECT_ID}","--commit=${COMMIT_SHA}","--build-id=${BUILD_ID}","--expected-resource-version=${_SERVICE_RESOURCE_VERSION}"]]' ]] ||
 	fail "the helper steps do not all get the build's project, commit, build ID and captured resource version"
-[[ $(jq -c '[.steps[] | select(.entrypoint == "python3" and .id != "plan") | .args | length] | unique' <<<"$steps") == '[6]' ]] || fail "only the plan step takes deploy flags"
+[[ $(jq -c --arg py "$cloud_sdk_python" '[.steps[] | select(.entrypoint == $py and .id != "plan") | .args | length] | unique' <<<"$steps") == '[6]' ]] || fail "only the plan step takes deploy flags"
 if grep -Eq -- "jobs'?,? *- *'?execute|'execute'|allow-unauthenticated|'--image=" "$repo_root/cloudbuild.yaml"; then
 	fail "cloudbuild.yaml still executes the job by name, sets IAM, or deploys an image directly"
 fi

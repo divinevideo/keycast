@@ -3,8 +3,8 @@
 # cloudbuild.yaml with Bun.YAML, applies the substitutions as Cloud Build
 # would, and runs the steps in order from the submitted directory. Docker steps
 # are simulated (a push records the tag in registry.json with this build's
-# digest). Steps with entrypoint python3 or gcloud really run, against the
-# fake gcloud and curl. The bash smoke-test step is not run. Each step's output goes to
+# digest). Steps using the Cloud SDK bundled Python entrypoint or gcloud really
+# run, against the fake gcloud and curl. The bash smoke-test step is not run. Each step's output goes to
 # builds/ID-step-N.log, like Cloud Build's own logs.
 #
 # Fake knobs (environment):
@@ -90,13 +90,15 @@ for ((i = 0; i < count; i++)); do
 			jq --arg tag "${args[1]}" --arg digest "$digest" '. + {($tag): $digest}' "$state/registry.json" >"$state/registry.tmp"
 			mv "$state/registry.tmp" "$state/registry.json"
 		fi
-	elif [[ $(jq -r .entrypoint <<<"$step") == python3 ]]; then
+	elif [[ $(jq -r .entrypoint <<<"$step") == /usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3 ]]; then
 		if [[ $(jq -r .id <<<"$step") == run-migrations && "${FAKE_LEGACY_BUILD_BEFORE_MIGRATE:-}" == 1 ]]; then
 			jq '. + [{id: "legacy-build", status: "QUEUED",
 				images: ["us-central1-docker.pkg.dev/openvine-co/docker/keycast:legacy"]}]' \
 				"$state/ongoing.json" >"$state/ongoing.tmp"
 			mv "$state/ongoing.tmp" "$state/ongoing.json"
 		fi
+		# Run against the host python3 in local tests; Cloud Build uses the
+		# Cloud SDK container's bundled interpreter path above.
 		if [[ $(jq -r .id <<<"$step") == deploy && "${FAKE_BUILD_DEPLOYS:-1}" == 0 ]]; then
 			:
 		elif ! python3 "${args[@]}" >"$log" 2>&1; then

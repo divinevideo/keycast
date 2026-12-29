@@ -6,6 +6,9 @@ type BuildConfig = {
   images: string[];
 };
 
+const CLOUD_SDK_PYTHON =
+  "/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3";
+
 const config = Bun.YAML.parse(
   readFileSync(new URL("../../cloudbuild.yaml", import.meta.url), "utf8"),
 ) as BuildConfig;
@@ -49,7 +52,7 @@ function runBuild(
       } else {
         throw new Error(`Unsupported Docker operation: ${args[0]}`);
       }
-    } else if (step.entrypoint === "python3") {
+    } else if (step.entrypoint === CLOUD_SDK_PYTHON) {
       expect(args[0]).toBe("scripts/cloudrun-release.py");
       expect(args).toContain(`--commit=${commit}`);
       expect(args).toContain(`--build-id=${buildId}`);

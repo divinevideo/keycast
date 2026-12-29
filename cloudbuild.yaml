@@ -32,9 +32,12 @@ steps:
   # progress, if keycast-migrate is not a job this pipeline pins, or if one of
   # its executions is unfinished. The deploy flags set no IAM: the service
   # keeps its existing invoker bindings, including public access.
+  # The release steps use the Cloud SDK image's bundled Python directly
+  # because gcr.io/google.com/cloudsdktool/cloud-sdk does not ship python3
+  # on $PATH.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'plan'
-    entrypoint: python3
+    entrypoint: '/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3'
     args:
       - 'scripts/cloudrun-release.py'
       - 'plan'
@@ -89,7 +92,7 @@ steps:
   # versions and takes an advisory lock, as before.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'run-migrations'
-    entrypoint: python3
+    entrypoint: '/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3'
     args:
       - 'scripts/cloudrun-release.py'
       - 'migrate'
@@ -114,7 +117,7 @@ steps:
   # traffic runs this build's digest.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'deploy'
-    entrypoint: python3
+    entrypoint: '/usr/lib/google-cloud-sdk/platform/bundledpythonunix/bin/python3'
     args:
       - 'scripts/cloudrun-release.py'
       - 'deploy'
