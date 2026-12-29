@@ -1891,3 +1891,138 @@ async fn test_expected_version_lift_waiting_on_a_resuspend_loses_to_it() {
     assert_eq!(status_version, version + 1);
     assert!(read_status_audit_rows(&pool, &pubkey).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_status_read_reports_account_claim_state() {
+    common::assert_test_database_url();
+    unsafe { std::env::set_var("KEYCAST_SERVICE_TOKEN", SERVICE_TOKEN) };
+    let pool = common::setup_test_db().await;
+
+    // 1. Archived Vine account (no email, no password_hash, hosted personal_key) -> unclaimed
+    let vine_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, username, vine_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, NOW(), NOW())",
+    )
+    .bind(&vine_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("vine-{}", &vine_pubkey[..12]))
+    .bind(format!("vine-id-{}", &vine_pubkey[..8]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO personal_keys (user_pubkey, encrypted_secret_key, tenant_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, NOW(), NOW())",
+    )
+    .bind(&vine_pubkey)
+    .bind(b"test-encrypted-key".as_slice())
+    .bind(TENANT_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 2. Unclaimed approved minor account (no email, no password_hash, hosted personal_key, verified_minor = true) -> unclaimed
+    let minor_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, username, verified_minor, verified_minor_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, TRUE, NOW(), NOW(), NOW())",
+    )
+    .bind(&minor_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("minor-{}", &minor_pubkey[..12]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO personal_keys (user_pubkey, encrypted_secret_key, tenant_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, NOW(), NOW())",
+    )
+    .bind(&minor_pubkey)
+    .bind(b"test-encrypted-key".as_slice())
+    .bind(TENANT_ID)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 3. Claimed email/password account -> claimed
+    let claimed_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, email, password_hash, email_verified, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())",
+    )
+    .bind(&claimed_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("claimed-{}@example.com", &claimed_pubkey[..12]))
+    .bind("$2b$04$dummyhashvaluefortest000000000000000000000000000000000")
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 4. Social-login account (email set, password_hash NULL) -> claimed
+    let social_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, email, email_verified, created_at, updated_at) \
+         VALUES ($1, $2, $3, TRUE, NOW(), NOW())",
+    )
+    .bind(&social_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("social-{}@example.com", &social_pubkey[..12]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 5. Orphaned old pubkey after key change (email/password cleared, personal_keys deleted,
+    //    vine_id/verified_minor left on the old row) -> claimed (human controlled it)
+    let rotated_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, vine_id, verified_minor, verified_minor_at, created_at, updated_at) \
+         VALUES ($1, $2, $3, TRUE, NOW(), NOW(), NOW())",
+    )
+    .bind(&rotated_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("rotated-vine-{}", &rotated_pubkey[..8]))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 6. Self-custody pubkey added to a team via find_or_create (no email, no password_hash,
+    //    no personal_keys row) -> claimed (owner holds their own key)
+    let team_keys = Keys::generate();
+    let team_pubkey = team_keys.public_key().to_hex();
+    UserRepository::new(pool.clone())
+        .find_or_create(TENANT_ID, &team_keys.public_key())
+        .await
+        .unwrap();
+
+    let app = build_app(create_test_auth_state(pool.clone()));
+
+    let vine_body = get_status_json(app.clone(), &vine_pubkey).await;
+    assert_eq!(vine_body["account_state"], "unclaimed");
+
+    let minor_body = get_status_json(app.clone(), &minor_pubkey).await;
+    assert_eq!(minor_body["account_state"], "unclaimed");
+    assert_eq!(minor_body["verified_minor"], true);
+
+    let claimed_body = get_status_json(app.clone(), &claimed_pubkey).await;
+    assert_eq!(claimed_body["account_state"], "claimed");
+
+    let social_body = get_status_json(app.clone(), &social_pubkey).await;
+    assert_eq!(social_body["account_state"], "claimed");
+
+    let rotated_body = get_status_json(app.clone(), &rotated_pubkey).await;
+    assert_eq!(rotated_body["account_state"], "claimed");
+
+    let team_body = get_status_json(app.clone(), &team_pubkey).await;
+    assert_eq!(team_body["account_state"], "claimed");
+
+    // Status write response carries account_state too.
+    let (code, put_body) = put_status(
+        &pool,
+        &vine_pubkey,
+        serde_json::json!({ "status": "suspended", "reason": "moderation" }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(put_body["account_state"], "unclaimed");
+}

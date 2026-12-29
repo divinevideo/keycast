@@ -466,6 +466,12 @@ pub struct FullAdminStatusRow {
     /// explicitly false. NULL `email_verified` (legacy rows) or no email is not
     /// unconfirmed.
     pub email_unconfirmed: bool,
+    /// True when Keycast holds a hosted personal key for the account and no
+    /// login credentials have been attached (`email IS NULL AND password_hash
+    /// IS NULL AND EXISTS personal_keys`), matching archived Vine accounts and
+    /// unclaimed minor accounts while excluding rotated old pubkeys and
+    /// self-custody team members.
+    pub unclaimed: bool,
     /// Moves on every status write; see `set_user_status_if`.
     pub status_version: i64,
 }
@@ -2758,6 +2764,10 @@ impl UserRepository {
         sqlx::query_as(
             "SELECT status, suspended_reason, suspended_at, verified_minor, verified_minor_at, \
              COALESCE(email IS NOT NULL AND email_verified = false, false) AS email_unconfirmed, \
+             (email IS NULL AND password_hash IS NULL AND EXISTS (\
+                 SELECT 1 FROM personal_keys pk \
+                 WHERE pk.user_pubkey = users.pubkey AND pk.tenant_id = users.tenant_id\
+             )) AS unclaimed, \
              status_version \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
@@ -5838,6 +5848,16 @@ mod tests {
         .await
         .unwrap();
 
+        sqlx::query(
+            "INSERT INTO personal_keys (user_pubkey, encrypted_secret_key, tenant_id, created_at, updated_at) \
+             VALUES ($1, $2, 1, NOW(), NOW())",
+        )
+        .bind(&pubkey)
+        .bind(b"test-encrypted-key".as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+
         assert!(repo.clear_verified_minor(&pubkey, 1).await.unwrap());
 
         let FullAdminStatusRow {
@@ -5845,6 +5865,7 @@ mod tests {
             suspended_reason,
             suspended_at,
             verified_minor,
+            unclaimed,
             ..
         } = repo
             .get_full_admin_status(&pubkey, 1)
@@ -5855,6 +5876,7 @@ mod tests {
         assert_eq!(suspended_reason.as_deref(), Some("age_review"));
         assert!(suspended_at.is_some());
         assert!(!verified_minor);
+        assert!(unclaimed);
 
         cleanup_user(&pool, &pubkey).await;
     }
