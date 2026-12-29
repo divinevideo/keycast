@@ -282,6 +282,7 @@ fn env_duration_millis(name: &str, default: Duration) -> Result<Duration, String
 pub enum EmailDeliveryPurpose {
     ClaimConfirmation,
     PasswordReset,
+    RegistrationVerification,
     Verification,
     EmailChange,
     EmailChangeNew,
@@ -295,6 +296,7 @@ impl EmailDeliveryPurpose {
         match self {
             Self::ClaimConfirmation => "claim_confirmation",
             Self::PasswordReset => "password_reset",
+            Self::RegistrationVerification => "registration_verification",
             Self::Verification => "verification",
             Self::EmailChange => "email_change",
             Self::EmailChangeNew => "email_change_new",
@@ -363,31 +365,76 @@ enum ReservationBackend {
 
 /// Owner token for global provider slots reserved during admission.
 pub struct EmailDeliveryReservation {
-    backend: ReservationBackend,
+    backend: Option<ReservationBackend>,
+}
+
+async fn release_redis_reservation(
+    redis: PrefixedRedis,
+    in_flight_key: String,
+    id: String,
+    slots: usize,
+) {
+    let arguments = vec![id, slots.to_string()];
+    if let Err(error) =
+        invoke_email_script::<i64>(&redis, RELEASE_SCRIPT, &[in_flight_key], &arguments).await
+    {
+        tracing::warn!(error = %error, "Failed to release email provider reservation");
+    }
 }
 
 impl EmailDeliveryReservation {
-    /// Release global provider capacity while retaining spent rolling budgets.
-    pub async fn release(self) {
-        if let ReservationBackend::Local { state, slots } = &self.backend {
-            let mut state = state.lock().expect("local email admission lock poisoned");
-            state.in_flight = state.in_flight.saturating_sub(*slots);
-            return;
+    fn new(backend: ReservationBackend) -> Self {
+        Self {
+            backend: Some(backend),
         }
-        let ReservationBackend::Redis {
-            redis,
-            in_flight_key,
-            id,
-            slots,
-        } = self.backend
-        else {
+    }
+
+    /// Release global provider capacity while retaining spent rolling budgets.
+    pub async fn release(mut self) {
+        let Some(backend) = self.backend.take() else {
             return;
         };
-        let arguments = vec![id, slots.to_string()];
-        if let Err(error) =
-            invoke_email_script::<i64>(&redis, RELEASE_SCRIPT, &[in_flight_key], &arguments).await
-        {
-            tracing::warn!(error = %error, "Failed to release email provider reservation");
+        match backend {
+            ReservationBackend::Local { state, slots } => {
+                let mut state = state.lock().expect("local email admission lock poisoned");
+                state.in_flight = state.in_flight.saturating_sub(slots);
+            }
+            ReservationBackend::Redis {
+                redis,
+                in_flight_key,
+                id,
+                slots,
+            } => {
+                release_redis_reservation(redis, in_flight_key, id, slots).await;
+            }
+            ReservationBackend::Unrestricted => {}
+        }
+    }
+}
+
+impl Drop for EmailDeliveryReservation {
+    fn drop(&mut self) {
+        let Some(backend) = self.backend.take() else {
+            return;
+        };
+        match backend {
+            ReservationBackend::Local { state, slots } => {
+                let mut state = state.lock().expect("local email admission lock poisoned");
+                state.in_flight = state.in_flight.saturating_sub(slots);
+            }
+            ReservationBackend::Redis {
+                redis,
+                in_flight_key,
+                id,
+                slots,
+            } => {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        release_redis_reservation(redis, in_flight_key, id, slots).await;
+                    });
+                }
+            }
+            ReservationBackend::Unrestricted => {}
         }
     }
 }
@@ -491,9 +538,9 @@ impl EmailDeliveryService {
             AdmissionBackend::Redis(redis) => redis,
             AdmissionBackend::Unrestricted => {
                 METRICS.observe_email_delivery_admission(purpose, "admitted", "none");
-                return Ok(EmailDeliveryReservation {
-                    backend: ReservationBackend::Unrestricted,
-                });
+                return Ok(EmailDeliveryReservation::new(
+                    ReservationBackend::Unrestricted,
+                ));
             }
             AdmissionBackend::Deny(reason) => {
                 METRICS.observe_email_delivery_admission(purpose, "suppressed", reason.as_str());
@@ -575,14 +622,12 @@ impl EmailDeliveryService {
                 "admitted",
                 if reason == 4 { "source_volume" } else { "none" },
             );
-            return Ok(EmailDeliveryReservation {
-                backend: ReservationBackend::Redis {
-                    redis: redis.clone(),
-                    in_flight_key,
-                    id,
-                    slots: provider_slots,
-                },
-            });
+            return Ok(EmailDeliveryReservation::new(ReservationBackend::Redis {
+                redis: redis.clone(),
+                in_flight_key,
+                id,
+                slots: provider_slots,
+            }));
         }
 
         let reason = match reason {
@@ -672,12 +717,10 @@ impl EmailDeliveryService {
         state.in_flight += request.delivery_slots;
         METRICS.observe_email_delivery_admission(purpose, "admitted", "local_fallback");
         drop(state);
-        Ok(EmailDeliveryReservation {
-            backend: ReservationBackend::Local {
-                state: self.local_fallback.clone(),
-                slots: request.delivery_slots,
-            },
-        })
+        Ok(EmailDeliveryReservation::new(ReservationBackend::Local {
+            state: self.local_fallback.clone(),
+            slots: request.delivery_slots,
+        }))
     }
 
     /// Return true only for the first suppressed anonymous request in one destination window.
@@ -755,6 +798,39 @@ impl EmailDeliveryService {
     #[must_use]
     pub fn captured_emails(&self) -> Vec<crate::email_service::CapturedEmail> {
         self.sender.get_captured_emails()
+    }
+
+    /// Compute a Retry-After delay (in seconds) matching the refusal reason.
+    #[must_use]
+    pub fn retry_after_seconds(&self, reason: EmailAdmissionRefusal) -> u32 {
+        let secs = match reason {
+            EmailAdmissionRefusal::DestinationCooldown
+            | EmailAdmissionRefusal::DestinationVolume => {
+                self.config.destination_cooldown.as_secs().max(1)
+            }
+            EmailAdmissionRefusal::AccountVolume => {
+                self.config.account_window.as_secs().clamp(1, 300)
+            }
+            EmailAdmissionRefusal::SourceVolume => {
+                self.config.source_window.as_secs().clamp(1, 300)
+            }
+            EmailAdmissionRefusal::GlobalVolume => self.config.global_window.as_secs().max(1),
+            EmailAdmissionRefusal::ProviderCapacity | EmailAdmissionRefusal::Unavailable => 60,
+        };
+        u32::try_from(secs).unwrap_or(u32::MAX)
+    }
+
+    pub async fn send_registration_verification(
+        &self,
+        email: &str,
+        token: &str,
+    ) -> Result<EmailProviderOutcome, EmailSendError> {
+        self.run_provider_call(EmailDeliveryPurpose::RegistrationVerification, async {
+            self.sender
+                .send_verification_email(email, token, None)
+                .await
+        })
+        .await
     }
 
     pub async fn send_verification(
@@ -1166,6 +1242,25 @@ mod tests {
         assert_eq!(denied.reason, EmailAdmissionRefusal::AccountVolume);
         reservation.release().await;
         assert_eq!(service.local_fallback.lock().unwrap().in_flight, 0);
+
+        // Dropping a reservation without calling release() must still free local in-flight slots.
+        let dropped_reservation = service
+            .admit_local(
+                EmailAdmissionRequest {
+                    tenant_id: 1,
+                    purpose: EmailDeliveryPurpose::RegistrationVerification,
+                    destinations: &["dropped@example.com"],
+                    account: None,
+                    source: Some("192.0.2.0"),
+                    delivery_slots: 2,
+                },
+                BTreeSet::from([subject_hash(1, "dropped@example.com")]),
+                "registration_verification",
+            )
+            .expect("second fallback reservation fits after explicit release");
+        assert_eq!(service.local_fallback.lock().unwrap().in_flight, 2);
+        drop(dropped_reservation);
+        assert_eq!(service.local_fallback.lock().unwrap().in_flight, 0);
     }
 
     #[tokio::test]
@@ -1321,7 +1416,7 @@ mod integration_tests {
             .unwrap();
         assert!(matches!(
             reservation.backend,
-            ReservationBackend::Local { .. }
+            Some(ReservationBackend::Local { .. })
         ));
         reservation.release().await;
     }

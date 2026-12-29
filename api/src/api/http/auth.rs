@@ -1276,11 +1276,14 @@ pub async fn register(
     // Admit before persisting the account/verification token or executing the provider call.
     // Reserving after password hashing and KMS encryption keeps global provider capacity
     // bounded to persistence and delivery instead of CPU/KMS latency.
+    // Registration uses its own destination purpose (`RegistrationVerification`) so anonymous
+    // resend-verification traffic cannot exhaust a new address's registration cooldown and a
+    // failed initial send can still be retried immediately via resend-verification.
     let source = email_delivery.coarse_source(&headers);
     let reservation = match email_delivery
         .admit(EmailAdmissionRequest {
             tenant_id,
-            purpose: EmailDeliveryPurpose::Verification,
+            purpose: EmailDeliveryPurpose::RegistrationVerification,
             destinations: &[&req.email],
             account: None,
             source: source.as_deref(),
@@ -1293,7 +1296,7 @@ pub async fn register(
             if email_delivery
                 .should_record_anonymous_suppression(
                     tenant_id,
-                    EmailDeliveryPurpose::Verification,
+                    EmailDeliveryPurpose::RegistrationVerification,
                     &req.email,
                     denied.reason,
                 )
@@ -1304,7 +1307,7 @@ pub async fn register(
                     &headers,
                     tenant_id,
                     endpoint,
-                    EmailDeliveryPurpose::Verification,
+                    EmailDeliveryPurpose::RegistrationVerification,
                     "suppressed",
                     Some(denied.reason.as_str()),
                     StatusCode::SERVICE_UNAVAILABLE.as_u16() as i32,
@@ -1315,7 +1318,7 @@ pub async fn register(
             return Err(AuthError::ServiceUnavailable {
                 message: "Verification email delivery is temporarily unavailable. Please try again shortly."
                     .to_string(),
-                retry_after: Some(60),
+                retry_after: Some(email_delivery.retry_after_seconds(denied.reason)),
             });
         }
     };
@@ -1351,34 +1354,45 @@ pub async fn register(
         &headers,
         tenant_id,
         endpoint,
-        EmailDeliveryPurpose::Verification,
+        EmailDeliveryPurpose::RegistrationVerification,
         "admitted",
         None,
         Some(&pubkey_hex),
     )
     .await;
 
-    // Send verification email through the shared bounded delivery service (required - user must verify before login)
-    let provider_outcome = email_delivery
-        .send_verification(&req.email, &verification_token)
+    // Run the bounded provider send, reservation release, and provider audit in a spawned task
+    // that we await so a client disconnect mid-send cannot drop the committed account's email
+    // delivery or leak the provider capacity reservation.
+    let send_pool = pool.clone();
+    let send_headers = headers.clone();
+    let send_email = req.email.clone();
+    let send_pubkey = pubkey_hex.clone();
+    let delivery_task = tokio::spawn(keycast_core::panic_scope::propagate(async move {
+        let provider_outcome = email_delivery
+            .send_registration_verification(&send_email, &verification_token)
+            .await;
+        reservation.release().await;
+        record_provider_event(
+            &send_pool,
+            &send_headers,
+            tenant_id,
+            endpoint,
+            EmailDeliveryPurpose::RegistrationVerification,
+            &provider_outcome,
+            Some(&send_pubkey),
+        )
         .await;
-    reservation.release().await;
-    record_provider_event(
-        pool,
-        &headers,
-        tenant_id,
-        endpoint,
-        EmailDeliveryPurpose::Verification,
-        &provider_outcome,
-        Some(&pubkey_hex),
-    )
-    .await;
-    if let Err(e) = &provider_outcome {
-        METRICS.inc_auth_email_send_failure("verification");
-        tracing::error!("Failed to send verification email to {}: {}", req.email, e);
-        // Continue even if email fails - user can resend later
-    } else {
-        tracing::info!("Sent verification email to {}", req.email);
+        if let Err(e) = &provider_outcome {
+            METRICS.inc_auth_email_send_failure("verification");
+            tracing::error!("Failed to send verification email to {}: {}", send_email, e);
+            // Continue even if email fails - user can resend later
+        } else {
+            tracing::info!("Sent verification email to {}", send_email);
+        }
+    }));
+    if let Err(join_err) = delivery_task.await {
+        tracing::error!("Verification email delivery task failed: {}", join_err);
     }
 
     tracing::info!(
