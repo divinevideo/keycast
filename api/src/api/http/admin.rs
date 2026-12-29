@@ -3705,3 +3705,107 @@ pub async fn batch_lookup_users(
 
     Ok(Json(BatchLookupResponse { results, not_found }))
 }
+
+// --- Batch email-confirmation lookup by pubkey (for moderation tools) ---
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchEmailConfirmationRequest {
+    pub pubkeys: Vec<String>,
+}
+
+/// Email-confirmation status for a single pubkey.
+///
+/// Intentionally omits the email address itself so moderation tooling can pair
+/// these flags with a pubkey without handling email PII.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchEmailConfirmationEntry {
+    pub has_email: bool,
+    pub email_verified: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct BatchEmailConfirmationResponse {
+    pub results: std::collections::HashMap<String, BatchEmailConfirmationEntry>,
+    pub not_found: Vec<String>,
+}
+
+/// POST /api/admin/users/email-confirmation/batch
+/// Look up whether each pubkey has an email set and whether it is confirmed.
+/// Requires `KEYCAST_SERVICE_TOKEN` bearer authorization (same as existing service-admin lookups).
+pub async fn batch_lookup_email_confirmation(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Json(req): Json<BatchEmailConfirmationRequest>,
+) -> ApiResult<Json<BatchEmailConfirmationResponse>> {
+    authorize_service_token(&headers)?;
+
+    if req.pubkeys.len() > 1000 {
+        return Err(ApiError::bad_request("Maximum 1000 pubkeys per request"));
+    }
+
+    let deduped: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        req.pubkeys
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+            .collect()
+    };
+
+    let tenant_id = tenant.0.id;
+    let user_repo = UserRepository::new(auth_state.state.db.clone());
+    let rows = user_repo
+        .find_email_confirmation_by_pubkeys(&deduped, tenant_id)
+        .await?;
+
+    let mut results = std::collections::HashMap::with_capacity(rows.len());
+    for row in rows {
+        results.insert(
+            row.pubkey,
+            BatchEmailConfirmationEntry {
+                has_email: row.has_email,
+                email_verified: row.email_verified,
+            },
+        );
+    }
+
+    let not_found: Vec<String> = deduped
+        .into_iter()
+        .filter(|p| !results.contains_key(p))
+        .collect();
+
+    Ok(Json(BatchEmailConfirmationResponse { results, not_found }))
+}
+
+#[cfg(test)]
+mod batch_email_confirmation_unit_tests {
+    use super::{BatchEmailConfirmationEntry, BatchEmailConfirmationResponse};
+    use std::collections::HashMap;
+
+    #[test]
+    fn serialized_entry_contains_only_confirmation_booleans_and_never_email() {
+        let mut results = HashMap::new();
+        results.insert(
+            "a".repeat(64),
+            BatchEmailConfirmationEntry {
+                has_email: true,
+                email_verified: false,
+            },
+        );
+        let response = BatchEmailConfirmationResponse {
+            results,
+            not_found: vec!["b".repeat(64)],
+        };
+
+        let value = serde_json::to_value(&response).expect("response should serialize");
+        let entry = value["results"][&"a".repeat(64)]
+            .as_object()
+            .expect("entry should be a JSON object");
+
+        assert_eq!(entry.len(), 2);
+        assert_eq!(entry.get("has_email"), Some(&serde_json::json!(true)));
+        assert_eq!(entry.get("email_verified"), Some(&serde_json::json!(false)));
+        assert!(!entry.contains_key("email"));
+    }
+}
