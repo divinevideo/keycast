@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# run-job-container JOB_JSON EXECUTION_NAME: runs the job's container command
+# the way Cloud Run would for that execution, with CLOUD_RUN_EXECUTION set by
+# the runtime after the job's own plain env values. /app/keycast is the only
+# thing swapped, for keycast-stub. Exits with the container's status.
+set -euo pipefail
+
+fixtures=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+container=$(jq -c '.spec.template.spec.template.spec.containers[0]' "$1")
+mapfile -t argv < <(jq -r --arg stub "$fixtures/keycast-stub" \
+	'((.command // []) + (.args // []))[] | gsub("/app/keycast"; $stub)' <<<"$container")
+((${#argv[@]} > 0)) || exit 127
+mapfile -t job_env < <(jq -r '.env // [] | .[] | select(.value != null) | "\(.name)=\(.value)"' <<<"$container")
+exec env -i PATH="$PATH" FAKE_STATE="${FAKE_STATE:?}" FAKE_MIGRATE_EXIT="${FAKE_MIGRATE_EXIT:-0}" \
+	"${job_env[@]}" CLOUD_RUN_EXECUTION="$2" "${argv[@]}"
