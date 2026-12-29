@@ -1926,7 +1926,18 @@ async fn test_status_read_reports_account_claim_state() {
     .unwrap();
 
     // 3. Claimed email/password account -> claimed
-    let claimed_pubkey = create_test_user(&pool).await;
+    let claimed_pubkey = Keys::generate().public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, email, password_hash, email_verified, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, TRUE, NOW(), NOW())",
+    )
+    .bind(&claimed_pubkey)
+    .bind(TENANT_ID)
+    .bind(format!("claimed-{}@example.com", &claimed_pubkey[..12]))
+    .bind("$2b$04$dummyhashvaluefortest000000000000000000000000000000000")
+    .execute(&pool)
+    .await
+    .unwrap();
 
     // 4. Social-login account (email set, password_hash NULL) -> claimed
     let social_pubkey = Keys::generate().public_key().to_hex();
