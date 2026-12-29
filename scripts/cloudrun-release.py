@@ -537,6 +537,8 @@ def without_output_only(resource):
 def check_desired(service, image, expected, traffic):
     """Fails unless service is keycast, running image alone, at the captured
     resource version, with exactly the given (vetted) traffic routes."""
+    if not isinstance(service, dict):
+        raise Stop("The rendered service is not a Cloud Run service.")
     if service.get("apiVersion") != "serving.knative.dev/v1" or service.get("kind") != "Service":
         raise Stop("The rendered service is not a Cloud Run service.")
     if dig(service, "metadata", "name") != SERVICE:
@@ -589,11 +591,19 @@ def plan(argv):
         )
     except (subprocess.CalledProcessError, json.JSONDecodeError):
         raise Stop("gcloud could not render the service with the deploy flags.") from None
-    if not isinstance(rendered, dict):
+    if not isinstance(rendered, dict) or not isinstance(rendered.get("metadata"), dict):
         raise Stop("gcloud could not render the service with the deploy flags.")
-    check_desired(rendered, image, expected, traffic)
+    # Re-verify the live service after dry-run so the render is known to have
+    # been built against the captured resource version, then pin that captured
+    # version on the planned object: Cloud Run's --dry-run returns a simulated
+    # (or omitted) metadata.resourceVersion instead of echoing the live one.
+    check_service(read_service(), expected)
     desired = without_output_only(rendered)
-    desired.get("spec", {}).get("template", {}).get("metadata", {}).pop("name", None)
+    desired["metadata"]["resourceVersion"] = expected
+    template_metadata = dig(desired, "spec", "template", "metadata")
+    if isinstance(template_metadata, dict):
+        template_metadata.pop("name", None)
+    check_desired(desired, image, expected, traffic)
 
     check_job(read_job())
     require_no_unfinished_execution()
