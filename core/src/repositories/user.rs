@@ -466,6 +466,10 @@ pub struct FullAdminStatusRow {
     /// explicitly false. NULL `email_verified` (legacy rows) or no email is not
     /// unconfirmed.
     pub email_unconfirmed: bool,
+    /// True when the account has no login credentials (`email IS NULL AND
+    /// password_hash IS NULL`), matching archived Vine accounts and unclaimed
+    /// minor accounts before claim completion.
+    pub unclaimed: bool,
     /// Moves on every status write; see `set_user_status_if`.
     pub status_version: i64,
 }
@@ -2758,6 +2762,7 @@ impl UserRepository {
         sqlx::query_as(
             "SELECT status, suspended_reason, suspended_at, verified_minor, verified_minor_at, \
              COALESCE(email IS NOT NULL AND email_verified = false, false) AS email_unconfirmed, \
+             (email IS NULL AND password_hash IS NULL) AS unclaimed, \
              status_version \
              FROM users WHERE pubkey = $1 AND tenant_id = $2",
         )
@@ -5845,6 +5850,7 @@ mod tests {
             suspended_reason,
             suspended_at,
             verified_minor,
+            unclaimed,
             ..
         } = repo
             .get_full_admin_status(&pubkey, 1)
@@ -5855,6 +5861,7 @@ mod tests {
         assert_eq!(suspended_reason.as_deref(), Some("age_review"));
         assert!(suspended_at.is_some());
         assert!(!verified_minor);
+        assert!(unclaimed);
 
         cleanup_user(&pool, &pubkey).await;
     }

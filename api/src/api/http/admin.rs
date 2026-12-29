@@ -2787,6 +2787,26 @@ pub(crate) fn authorize_configured_service_token(
     }
 }
 
+/// Whether a Keycast user row has been claimed by a human, using the same
+/// `account_state` vocabulary as `create-minor-account` for live user rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountClaimState {
+    Claimed,
+    Unclaimed,
+}
+
+impl AccountClaimState {
+    #[must_use]
+    pub const fn from_unclaimed(unclaimed: bool) -> Self {
+        if unclaimed {
+            Self::Unclaimed
+        } else {
+            Self::Claimed
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UserStatusResponse {
     pub pubkey: String,
@@ -2801,6 +2821,9 @@ pub struct UserStatusResponse {
     /// Stored email that has not been confirmed (`email_verified` explicitly
     /// false). Always serialized.
     pub email_unconfirmed: bool,
+    /// Claim state for this account (`"claimed"` or `"unclaimed"`), matching
+    /// `create-minor-account`. Always serialized.
+    pub account_state: AccountClaimState,
     /// Counter that moves on every status write, same-status writes included.
     /// Send it back as `expected_status_version` to refuse a write if any status
     /// write landed since this read. Always serialized.
@@ -2824,6 +2847,7 @@ pub async fn get_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        unclaimed,
         status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
@@ -2838,6 +2862,7 @@ pub async fn get_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        account_state: AccountClaimState::from_unclaimed(unclaimed),
         status_version,
     }))
 }
@@ -3048,7 +3073,7 @@ pub async fn set_user_status_admin(
     // them separately. This is the write path (infrequent), so the extra query
     // is acceptable. Status fields and status_version come from the update
     // above, not this read.
-    let (verified_minor, verified_minor_at, email_unconfirmed) = user_repo
+    let (verified_minor, verified_minor_at, email_unconfirmed, unclaimed) = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
         .await?
         .map(|row| {
@@ -3056,9 +3081,10 @@ pub async fn set_user_status_admin(
                 row.verified_minor,
                 row.verified_minor_at,
                 row.email_unconfirmed,
+                row.unclaimed,
             )
         })
-        .unwrap_or((false, None, false));
+        .unwrap_or((false, None, false, false));
 
     Ok(Json(UserStatusResponse {
         pubkey,
@@ -3068,6 +3094,7 @@ pub async fn set_user_status_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        account_state: AccountClaimState::from_unclaimed(unclaimed),
         status_version,
     }))
 }
@@ -3250,6 +3277,7 @@ pub async fn clear_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        unclaimed,
         status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
@@ -3264,6 +3292,7 @@ pub async fn clear_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        account_state: AccountClaimState::from_unclaimed(unclaimed),
         status_version,
     }))
 }
@@ -3353,6 +3382,7 @@ pub async fn set_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        unclaimed,
         status_version,
     } = user_repo
         .get_full_admin_status(&pubkey, tenant_id)
@@ -3367,6 +3397,7 @@ pub async fn set_verified_minor_admin(
         verified_minor,
         verified_minor_at,
         email_unconfirmed,
+        account_state: AccountClaimState::from_unclaimed(unclaimed),
         status_version,
     }))
 }
