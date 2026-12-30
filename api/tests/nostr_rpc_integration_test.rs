@@ -397,20 +397,22 @@ async fn invoke_nostr_rpc(
     dpop_proof: Option<&str>,
     request: NostrRpcRequest,
 ) -> Result<NostrRpcResponse, RpcError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "Authorization",
-        auth_header
-            .parse()
-            .expect("Authorization header should be valid"),
-    );
-    headers.insert("host", "login.divine.video".parse().expect("valid host"));
-    headers.insert("x-forwarded-proto", "https".parse().expect("valid proto"));
+    let body = serde_json::to_vec(&request).expect("RPC request should serialize");
+    let mut builder = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/nostr")
+        .header("Authorization", auth_header)
+        .header("Content-Type", "application/json")
+        .header("host", "login.divine.video")
+        .header("x-forwarded-proto", "https");
     if let Some(proof) = dpop_proof {
-        headers.insert("DPoP", proof.parse().expect("valid DPoP header"));
+        builder = builder.header("DPoP", proof);
     }
+    let http_request = builder
+        .body(axum::body::Body::from(body))
+        .expect("HTTP request should build");
 
-    let Json(response) = nostr_rpc(tenant, State(auth_state), headers, Json(request)).await?;
+    let Json(response) = nostr_rpc(tenant, State(auth_state), http_request).await?;
     Ok(response)
 }
 

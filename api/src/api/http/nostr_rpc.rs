@@ -5,8 +5,8 @@ use crate::activity_log::ActivityLogResult;
 use crate::handlers::http_rpc_handler::{HandlerError, HttpRpcHandler};
 use crate::state::{AccountGateState, AccountStatusCache};
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
+    extract::{rejection::JsonRejection, FromRequest, Request, State},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -14,7 +14,7 @@ use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::MAX_CREATOR_BINDING_PAYLOAD_BYTES;
 use keycast_core::dm_notify::{NotifyHostAllowlist, NotifyTarget};
-use keycast_core::metrics::METRICS;
+use keycast_core::metrics::{normalize_http_rpc_method, HttpRpcTimeoutStage, METRICS};
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
 };
@@ -71,7 +71,7 @@ enum AccountGateLoadError {
 }
 
 /// RPC request format (mirrors NIP-46)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct NostrRpcRequest {
     pub method: String,
     #[serde(default)]
@@ -106,6 +106,7 @@ impl NostrRpcResponse {
 #[derive(Debug)]
 pub enum RpcError {
     Auth(AuthError),
+    JsonRejection(JsonRejection),
     AccountSuspended(String),
     InvalidParams(String),
     UnsupportedMethod(String),
@@ -121,6 +122,7 @@ impl IntoResponse for RpcError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             RpcError::Auth(e) => return e.into_response(),
+            RpcError::JsonRejection(rejection) => return rejection.into_response(),
             RpcError::AccountSuspended(msg) => (StatusCode::FORBIDDEN, msg),
             RpcError::InvalidParams(msg) => (StatusCode::BAD_REQUEST, msg),
             RpcError::UnsupportedMethod(method) => (
@@ -179,32 +181,86 @@ impl From<HandlerError> for RpcError {
 ///
 /// Uses BLAKE3 token cache - on cache hit, skips UCAN verification entirely.
 /// All operations use cached handler with in-memory permission validation (no DB hits).
+pub(crate) fn parse_content_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
 pub async fn nostr_rpc(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<AuthState>,
-    headers: HeaderMap,
-    Json(req): Json<NostrRpcRequest>,
+    request: Request,
 ) -> Result<Json<NostrRpcResponse>, RpcError> {
-    let method = req.method.clone();
-    let started = Instant::now();
-    // The route also carries a tower timeout, but that layer drops this future
-    // whole, so a request bounded there records no latency sample at all — the
-    // long tail this endpoint exists to measure would be the one bucket that
-    // stays empty. Bound the handler here instead, where the method label and
-    // the observation survive, and leave the layer as a wider backstop for the
-    // work outside this function.
-    let response = match tokio::time::timeout(
-        HANDLER_TIMEOUT,
-        nostr_rpc_inner(tenant, auth_state, headers, req),
+    let headers = request.headers().clone();
+    let content_length = parse_content_length(&headers);
+    let started = tokio::time::Instant::now();
+    let deadline = started + HANDLER_TIMEOUT;
+
+    // One shared deadline covers both reading/parsing the streaming request
+    // body and executing `nostr_rpc_inner`. Reading the body inside the handler
+    // keeps slow or stalled HTTP/2 uploads inside `HTTP_RPC_HANDLER_TIMEOUT`
+    // (returning HTTP 504 with `body_read` timeout attribution) and ensures slow
+    // uploads leave only their remaining budget for handler execution instead
+    // of being silently dropped by the outer 10s Tower backstop.
+    let body_read_started = started;
+    let req = match tokio::time::timeout_at(
+        deadline,
+        Json::<NostrRpcRequest>::from_request(request, &auth_state),
     )
     .await
     {
-        Ok(response) => response,
-        Err(_) => Err(RpcError::Timeout(format!(
-            "RPC request timed out after {}s",
-            HANDLER_TIMEOUT.as_secs()
-        ))),
+        Ok(Ok(Json(req))) => {
+            METRICS.observe_http_rpc_body_read("success", body_read_started.elapsed());
+            req
+        }
+        Ok(Err(rejection)) => {
+            METRICS.observe_http_rpc_body_read("client_error", body_read_started.elapsed());
+            return Err(RpcError::JsonRejection(rejection));
+        }
+        Err(_) => {
+            let elapsed = started.elapsed();
+            METRICS.observe_http_rpc_body_read("timeout", body_read_started.elapsed());
+            METRICS.inc_http_rpc_timeout(HttpRpcTimeoutStage::BodyRead);
+            METRICS.observe_http_rpc_request("unknown", "timeout", elapsed);
+            tracing::warn!(
+                stage = HttpRpcTimeoutStage::BodyRead.as_str(),
+                content_length = content_length,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "HTTP RPC request timed out while reading request body"
+            );
+            return Err(RpcError::Timeout(format!(
+                "RPC request timed out after {}s",
+                HANDLER_TIMEOUT.as_secs()
+            )));
+        }
     };
+
+    let body_read_duration = body_read_started.elapsed();
+    let method = req.method.clone();
+    let response =
+        match tokio::time::timeout_at(deadline, nostr_rpc_inner(tenant, auth_state, headers, req))
+            .await
+        {
+            Ok(response) => response,
+            Err(_) => {
+                let elapsed = started.elapsed();
+                METRICS.inc_http_rpc_timeout(HttpRpcTimeoutStage::Handler);
+                tracing::warn!(
+                    stage = HttpRpcTimeoutStage::Handler.as_str(),
+                    method = normalize_http_rpc_method(&method),
+                    content_length = content_length,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    body_read_ms = body_read_duration.as_millis() as u64,
+                    "HTTP RPC request timed out during handler execution"
+                );
+                Err(RpcError::Timeout(format!(
+                    "RPC request timed out after {}s",
+                    HANDLER_TIMEOUT.as_secs()
+                )))
+            }
+        };
     let outcome = http_rpc_outcome(&response);
     METRICS.observe_http_rpc_request(&method, outcome, started.elapsed());
     response
@@ -520,7 +576,8 @@ fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'st
     match response {
         Ok(_) => "success",
         Err(RpcError::Auth(_)) => "auth_error",
-        Err(RpcError::InvalidParams(_))
+        Err(RpcError::JsonRejection(_))
+        | Err(RpcError::InvalidParams(_))
         | Err(RpcError::UnsupportedMethod(_))
         | Err(RpcError::SigningFailed(_))
         | Err(RpcError::EncryptionFailed(_))

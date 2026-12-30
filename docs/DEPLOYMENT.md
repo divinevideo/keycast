@@ -865,7 +865,9 @@ The endpoint is unauthenticated and reads only in-process state, so a scrape doe
 | `keycast_http_rpc_cache_misses_total` | counter | HTTP RPC handler loaded from DB |
 | `keycast_http_rpc_cache_size` | gauge | Current HTTP RPC handlers in cache |
 | `keycast_http_rpc_success_total` | counter | HTTP RPC requests processed successfully |
-| `keycast_http_rpc_request_duration_seconds` | histogram | Total HTTP RPC request latency, labelled `method` and `outcome` |
+| `keycast_http_rpc_timeouts_total` | counter | HTTP RPC 504 timeouts by stage (`body_read`, `handler`, `backstop`) |
+| `keycast_http_rpc_body_read_duration_seconds` | histogram | HTTP RPC request-body read and JSON parse latency, labelled `outcome` |
+| `keycast_http_rpc_request_duration_seconds` | histogram | Total HTTP RPC request latency (including body read), labelled `method` and `outcome` |
 | `keycast_http_rpc_operation_duration_seconds` | histogram | Signing, encryption, decryption, and batch latency excluding authentication and account-status checks, labelled `method` and `outcome` |
 | `keycast_http_rpc_status_check_duration_seconds` | histogram | Live account-status check latency, labelled `outcome` |
 | `keycast_http_rpc_db_acquire_duration_seconds` | histogram | Database pool acquisition latency, labelled `operation` and `outcome` |
