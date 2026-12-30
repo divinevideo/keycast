@@ -117,6 +117,34 @@ A pinned or split serving route, a tag on the serving route, a zero-percent rout
 
 Migrations run before the deploy and are not undone. A release that fails after its `run-migrations` step leaves the schema migrated with the previous revision still serving (on a 409 or a failed rollout) or the new one serving (after a failed smoke check). Every migration must stay compatible with the revision serving before the release. A rollback, by hand or through the workflow, restores an image and never reverses a migration: roll back only to a commit that works with the schema as it is now.
 
+#### Interrupted signup index builds
+
+Migrations `20261230010000` and `20261230010100` each build one index concurrently
+outside a transaction. A failed build can leave an invalid index. A disconnect
+after the build can also leave a valid index before SQLx records success. A retry
+deliberately fails on either name collision so it cannot silently accept a broken index.
+
+With release jobs stopped, use the direct database connection to check both states.
+
+```sql
+SELECT m.version, m.name, s.success, i.indisready, i.indisvalid,
+       pg_get_indexdef(i.indexrelid) AS definition
+FROM (VALUES
+    (20261230010000, 'public.idx_users_tenant_created_at'),
+    (20261230010100, 'public.idx_users_legacy_signup_created_at')
+) AS m(version, name)
+LEFT JOIN _sqlx_migrations s ON s.version = m.version
+LEFT JOIN pg_index i ON i.indexrelid = to_regclass(m.name);
+```
+
+If the migration row is absent, confirm no build is in progress and the leftover
+index matches that migration on `public.users`. Drop only that index with
+`DROP INDEX CONCURRENTLY` using its qualified name in autocommit mode, then retry
+the normal migration job. If both are absent, just retry. Leave recorded successes
+alone. Stop for database owner review on a conflicting definition, an inconsistent
+recorded migration or an unexpected object. Never edit SQLx history. After the
+retry, verify both rows show success, ready and valid.
+
 ### Cloud Run service settings
 
 | Setting | Value |
