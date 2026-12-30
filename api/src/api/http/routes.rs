@@ -6,6 +6,7 @@ use axum::{
     BoxError, Router,
 };
 use keycast_core::authorization_channel::AuthorizationSender;
+use keycast_core::metrics::{HttpRpcTimeoutStage, METRICS};
 use sqlx::PgPool;
 use std::{sync::Arc, time::Duration};
 use tower::{timeout::error::Elapsed, ServiceBuilder};
@@ -20,13 +21,20 @@ use crate::state::KeycastState;
 use axum::response::Json as AxumJson;
 use serde_json::Value as JsonValue;
 
+const NOSTR_RPC_BACKSTOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy)]
+struct NostrRpcBackstopTimeoutHit;
+
 async fn nostr_rpc_timeout_error(error: BoxError) -> axum::response::Response {
     if error.is::<Elapsed>() {
-        (
+        let mut response = (
             StatusCode::GATEWAY_TIMEOUT,
             AxumJson(serde_json::json!({ "error": "RPC request timed out" })),
         )
-            .into_response()
+            .into_response();
+        response.extensions_mut().insert(NostrRpcBackstopTimeoutHit);
+        response
     } else {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -34,6 +42,29 @@ async fn nostr_rpc_timeout_error(error: BoxError) -> axum::response::Response {
         )
             .into_response()
     }
+}
+
+async fn observe_nostr_rpc_backstop(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let started = tokio::time::Instant::now();
+    let content_length = nostr_rpc::parse_content_length(request.headers());
+    let mut response = next.run(request).await;
+    if response
+        .extensions_mut()
+        .remove::<NostrRpcBackstopTimeoutHit>()
+        .is_some()
+    {
+        METRICS.inc_http_rpc_timeout(HttpRpcTimeoutStage::Backstop);
+        tracing::warn!(
+            stage = HttpRpcTimeoutStage::Backstop.as_str(),
+            content_length = content_length,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "HTTP RPC request timed out in outer backstop layer"
+        );
+    }
+    response
 }
 
 async fn development_emails(
@@ -195,13 +226,17 @@ pub fn api_routes(
         .with_state(auth_state.clone());
 
     // NIP-46 RPC endpoint (OAuth access token auth, public CORS for third-party apps)
-    // Backstop only. The handler carries its own 8s bound so timed-out requests
-    // still land in the RPC latency histogram with their method label; this
-    // layer covers what runs outside the handler (body read, extractors) and
-    // sits above that bound so it does not pre-empt the observed path.
+    // Last-resort backstop only. The handler bounds both request-body reading
+    // and RPC execution under a single shared 8s `HTTP_RPC_HANDLER_TIMEOUT`
+    // deadline so timed-out requests record stage metrics and structured
+    // warnings; this 10s layer only covers work outside the handler (such as
+    // `TenantExtractor`).
     let nostr_rpc_timeout = ServiceBuilder::new()
+        .layer(axum::middleware::from_fn(observe_nostr_rpc_backstop))
         .layer(HandleErrorLayer::new(nostr_rpc_timeout_error))
-        .layer(tower::timeout::TimeoutLayer::new(Duration::from_secs(10)));
+        .layer(tower::timeout::TimeoutLayer::new(
+            NOSTR_RPC_BACKSTOP_TIMEOUT,
+        ));
 
     let nostr_rpc_routes = Router::new()
         .route("/nostr", post(nostr_rpc::nostr_rpc))
@@ -678,6 +713,9 @@ mod tests {
 
     #[tokio::test]
     async fn nostr_rpc_timeout_layer_maps_elapsed_to_504() {
+        let before = METRICS
+            .http_rpc_timeouts_backstop
+            .load(std::sync::atomic::Ordering::Relaxed);
         let app = Router::new()
             .route(
                 "/slow",
@@ -688,12 +726,19 @@ mod tests {
             )
             .layer(
                 ServiceBuilder::new()
+                    .layer(axum::middleware::from_fn(observe_nostr_rpc_backstop))
                     .layer(HandleErrorLayer::new(nostr_rpc_timeout_error))
                     .layer(tower::timeout::TimeoutLayer::new(Duration::from_millis(1))),
             );
 
         let response = app
-            .oneshot(Request::builder().uri("/slow").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/slow")
+                    .header("content-length", "128")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .expect("timeout response");
 
@@ -703,6 +748,10 @@ mod tests {
             .expect("body bytes");
         let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
         assert_eq!(body["error"], "RPC request timed out");
+        let after = METRICS
+            .http_rpc_timeouts_backstop
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(after, before + 1);
     }
 
     #[test]

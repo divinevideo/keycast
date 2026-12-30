@@ -87,6 +87,23 @@ struct EmailProviderDurationMetric {
     sum: f64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpRpcTimeoutStage {
+    BodyRead,
+    Handler,
+    Backstop,
+}
+
+impl HttpRpcTimeoutStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BodyRead => "body_read",
+            Self::Handler => "handler",
+            Self::Backstop => "backstop",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct HttpRpcDurationKey {
     method: String,
@@ -209,6 +226,12 @@ pub struct Metrics {
     pub http_rpc_success: AtomicU64,
     /// HTTP RPC authorization errors
     pub http_rpc_auth_errors: AtomicU64,
+    /// HTTP RPC 504 timeouts during request-body reading/parsing
+    pub http_rpc_timeouts_body_read: AtomicU64,
+    /// HTTP RPC 504 timeouts during post-parse handler execution
+    pub http_rpc_timeouts_handler: AtomicU64,
+    /// HTTP RPC 504 timeouts caught by the outer Tower backstop layer
+    pub http_rpc_timeouts_backstop: AtomicU64,
     /// Current SQLx pool size observed by HTTP RPC.
     pub http_rpc_db_pool_size: AtomicU64,
     /// Current SQLx idle connection count observed by HTTP RPC.
@@ -257,6 +280,7 @@ pub struct Metrics {
     email_provider_durations: Mutex<BTreeMap<EmailProviderKey, EmailProviderDurationMetric>>,
     email_provider_in_flight: AtomicU64,
     http_rpc_request_durations: Mutex<BTreeMap<HttpRpcDurationKey, HttpRpcDurationMetric>>,
+    http_rpc_body_read_durations: Mutex<BTreeMap<String, HttpRpcDurationMetric>>,
     http_rpc_operation_durations:
         Mutex<BTreeMap<HttpRpcDurationKey, HttpRpcOperationDurationMetric>>,
     http_rpc_status_check_durations: Mutex<BTreeMap<String, HttpRpcDurationMetric>>,
@@ -315,6 +339,9 @@ impl Metrics {
             http_rpc_account_status_cache_size: AtomicU64::new(0),
             http_rpc_success: AtomicU64::new(0),
             http_rpc_auth_errors: AtomicU64::new(0),
+            http_rpc_timeouts_body_read: AtomicU64::new(0),
+            http_rpc_timeouts_handler: AtomicU64::new(0),
+            http_rpc_timeouts_backstop: AtomicU64::new(0),
             http_rpc_db_pool_size: AtomicU64::new(0),
             http_rpc_db_pool_idle: AtomicU64::new(0),
             http_rpc_activity_dropped: AtomicU64::new(0),
@@ -348,6 +375,7 @@ impl Metrics {
             email_provider_durations: Mutex::new(BTreeMap::new()),
             email_provider_in_flight: AtomicU64::new(0),
             http_rpc_request_durations: Mutex::new(BTreeMap::new()),
+            http_rpc_body_read_durations: Mutex::new(BTreeMap::new()),
             http_rpc_operation_durations: Mutex::new(BTreeMap::new()),
             http_rpc_status_check_durations: Mutex::new(BTreeMap::new()),
             http_rpc_db_acquire_durations: Mutex::new(BTreeMap::new()),
@@ -563,6 +591,25 @@ impl Metrics {
 
     pub fn inc_http_rpc_auth_error(&self) {
         self.http_rpc_auth_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn inc_http_rpc_timeout(&self, stage: HttpRpcTimeoutStage) {
+        let counter = match stage {
+            HttpRpcTimeoutStage::BodyRead => &self.http_rpc_timeouts_body_read,
+            HttpRpcTimeoutStage::Handler => &self.http_rpc_timeouts_handler,
+            HttpRpcTimeoutStage::Backstop => &self.http_rpc_timeouts_backstop,
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn observe_http_rpc_body_read(&self, outcome: &str, duration: Duration) {
+        let outcome = normalize_http_rpc_outcome(outcome).to_string();
+        let mut duration_metrics = self
+            .http_rpc_body_read_durations
+            .lock()
+            .expect("http rpc body read duration metrics lock poisoned");
+        let metric = duration_metrics.entry(outcome).or_default();
+        metric.observe(&HTTP_RPC_DURATION_BUCKETS, duration);
     }
 
     pub fn observe_http_rpc_request(&self, method: &str, outcome: &str, duration: Duration) {
@@ -1108,6 +1155,41 @@ impl Metrics {
             self.http_rpc_auth_errors.load(Ordering::Relaxed)
         ));
 
+        output
+            .push_str("\n# HELP keycast_http_rpc_timeouts_total HTTP RPC 504 timeouts by stage\n");
+        output.push_str("# TYPE keycast_http_rpc_timeouts_total counter\n");
+        output.push_str(&format!(
+            "keycast_http_rpc_timeouts_total{{stage=\"body_read\"}} {}\n",
+            self.http_rpc_timeouts_body_read.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "keycast_http_rpc_timeouts_total{{stage=\"handler\"}} {}\n",
+            self.http_rpc_timeouts_handler.load(Ordering::Relaxed)
+        ));
+        output.push_str(&format!(
+            "keycast_http_rpc_timeouts_total{{stage=\"backstop\"}} {}\n",
+            self.http_rpc_timeouts_backstop.load(Ordering::Relaxed)
+        ));
+
+        output.push_str(
+            "\n# HELP keycast_http_rpc_body_read_duration_seconds HTTP RPC request-body read and JSON parse latency by outcome\n",
+        );
+        output.push_str("# TYPE keycast_http_rpc_body_read_duration_seconds histogram\n");
+        for (outcome, metric) in self
+            .http_rpc_body_read_durations
+            .lock()
+            .expect("http rpc body read duration metrics lock poisoned")
+            .iter()
+        {
+            render_histogram(
+                &mut output,
+                "keycast_http_rpc_body_read_duration_seconds",
+                &format!("outcome=\"{outcome}\""),
+                metric,
+                &HTTP_RPC_DURATION_BUCKETS,
+            );
+        }
+
         output.push_str(
             "\n# HELP keycast_http_rpc_request_duration_seconds HTTP RPC request latency by method and outcome\n",
         );
@@ -1508,7 +1590,7 @@ fn render_histogram<const N: usize>(
     output.push_str(&format!("{name}_count{{{labels}}} {}\n", metric.count));
 }
 
-fn normalize_http_rpc_method(method: &str) -> &'static str {
+pub fn normalize_http_rpc_method(method: &str) -> &'static str {
     match method {
         "get_public_key" => "get_public_key",
         "sign_event" => "sign_event",
@@ -1519,6 +1601,7 @@ fn normalize_http_rpc_method(method: &str) -> &'static str {
         "nip44_decrypt" => "nip44_decrypt",
         "nip17_unwrap_batch" => "nip17_unwrap_batch",
         "nip17_wrap_batch" => "nip17_wrap_batch",
+        "unknown" => "unknown",
         _ => "unsupported",
     }
 }
@@ -1726,7 +1809,7 @@ pub static METRICS: Lazy<Metrics> = Lazy::new(Metrics::new);
 
 #[cfg(test)]
 mod tests {
-    use super::Metrics;
+    use super::{HttpRpcTimeoutStage, Metrics};
     use crate::bcrypt_admission::{BcryptOperation, BcryptWorkload};
     use std::time::Duration;
 
@@ -1929,6 +2012,41 @@ mod tests {
         assert!(output.contains("keycast_http_rpc_db_pool_size 50"));
         assert!(output.contains("keycast_http_rpc_db_pool_idle 2"));
         assert!(output.contains("keycast_http_rpc_activity_dropped_total 1"));
+    }
+
+    #[test]
+    fn test_http_rpc_body_read_and_timeout_metrics_render() {
+        let metrics = Metrics::new();
+
+        metrics.inc_http_rpc_timeout(HttpRpcTimeoutStage::BodyRead);
+        metrics.inc_http_rpc_timeout(HttpRpcTimeoutStage::Handler);
+        metrics.inc_http_rpc_timeout(HttpRpcTimeoutStage::Handler);
+        metrics.inc_http_rpc_timeout(HttpRpcTimeoutStage::Backstop);
+        metrics.observe_http_rpc_body_read("success", Duration::from_millis(120));
+        metrics.observe_http_rpc_body_read("timeout", Duration::from_secs(8));
+        metrics.observe_http_rpc_body_read("client_error", Duration::from_millis(5));
+        metrics.observe_http_rpc_body_read("unbounded_label", Duration::from_millis(10));
+        metrics.observe_http_rpc_request("unknown", "timeout", Duration::from_secs(8));
+
+        let output = metrics.to_prometheus();
+
+        assert!(output.contains("keycast_http_rpc_timeouts_total{stage=\"body_read\"} 1"));
+        assert!(output.contains("keycast_http_rpc_timeouts_total{stage=\"handler\"} 2"));
+        assert!(output.contains("keycast_http_rpc_timeouts_total{stage=\"backstop\"} 1"));
+        assert!(output
+            .contains("keycast_http_rpc_body_read_duration_seconds_count{outcome=\"success\"} 1"));
+        assert!(output.contains(
+            "keycast_http_rpc_body_read_duration_seconds_bucket{outcome=\"timeout\",le=\"10\"} 1"
+        ));
+        assert!(output.contains(
+            "keycast_http_rpc_body_read_duration_seconds_count{outcome=\"client_error\"} 1"
+        ));
+        assert!(output
+            .contains("keycast_http_rpc_body_read_duration_seconds_count{outcome=\"other\"} 1"));
+        assert!(!output.contains("unbounded_label"));
+        assert!(output.contains(
+            "keycast_http_rpc_request_duration_seconds_count{method=\"unknown\",outcome=\"timeout\"} 1"
+        ));
     }
 
     #[test]

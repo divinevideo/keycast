@@ -254,24 +254,23 @@ async fn invoke_rpc(
     method: &str,
     params: Vec<Value>,
 ) -> Result<NostrRpcResponse, RpcError> {
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "Authorization",
-        format!("Bearer {}", token).parse().expect("valid header"),
-    );
-    headers.insert("host", "login.divine.video".parse().expect("valid host"));
-    headers.insert("x-forwarded-proto", "https".parse().expect("valid proto"));
+    let body = serde_json::to_vec(&NostrRpcRequest {
+        method: method.to_string(),
+        params,
+    })
+    .expect("RPC request should serialize");
+    let http_request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/nostr")
+        .header("Authorization", format!("Bearer {}", token))
+        .header("Content-Type", "application/json")
+        .header("host", "login.divine.video")
+        .header("x-forwarded-proto", "https")
+        .body(axum::body::Body::from(body))
+        .expect("HTTP request should build");
 
-    let Json(response) = nostr_rpc(
-        tenant_extractor(tenant_id),
-        State(auth_state),
-        headers,
-        Json(NostrRpcRequest {
-            method: method.to_string(),
-            params,
-        }),
-    )
-    .await?;
+    let Json(response) =
+        nostr_rpc(tenant_extractor(tenant_id), State(auth_state), http_request).await?;
     Ok(response)
 }
 
