@@ -36,8 +36,5 @@
 	},
 	"dependencies": {
 		"@types/bun": "^1.5.0"
-	},
-	"overrides": {
-		"lodash": "^4.18.1"
 	}
 }
