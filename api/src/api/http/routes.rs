@@ -417,10 +417,14 @@ pub fn api_routes(
         )
         .with_state(auth_state.clone());
 
-    // The endpoint's documented contract accepts up to 1,000 RFC-sized email
-    // addresses, which cannot fit inside the general 64 KiB JSON ceiling.
+    // Batch admin lookup endpoints accept up to 1,000 items (RFC-sized email
+    // addresses or 64-char hex pubkeys), which exceed the general 64 KiB JSON ceiling.
     let batch_lookup_route = Router::new()
         .route("/admin/users/batch-lookup", post(admin::batch_lookup_users))
+        .route(
+            "/admin/users/email-confirmation/batch",
+            post(admin::batch_lookup_email_confirmation),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(
             expensive_work::BATCH_LOOKUP_BODY_LIMIT,
         ))

@@ -453,6 +453,17 @@ pub enum SetVerifiedMinorOutcome {
     Unclaimed,
 }
 
+/// Email-presence and confirmation status for a single account pubkey.
+///
+/// Deliberately omits the email address itself so moderation tools can pair
+/// this with a pubkey without receiving PII.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct PubkeyEmailConfirmation {
+    pub pubkey: String,
+    pub has_email: bool,
+    pub email_verified: bool,
+}
+
 /// Status + suspension + verified-minor + email-confirmation fields for `get_full_admin_status`
 /// (admin status endpoints).
 #[derive(Debug, FromRow)]
@@ -3561,6 +3572,41 @@ impl UserRepository {
 
         Ok(rows)
     }
+
+    /// Look up email-presence and confirmation flags for multiple pubkeys in one query.
+    ///
+    /// Deliberately does not select the email address column so moderation callers
+    /// never receive PII alongside pubkeys.
+    ///
+    /// `has_email` is true when `email` is non-NULL and non-blank.
+    /// `email_verified` is true only when `has_email` is true and `email_verified` is true
+    /// (NULL or false both report `false`).
+    pub async fn find_email_confirmation_by_pubkeys(
+        &self,
+        pubkeys: &[String],
+        tenant_id: i64,
+    ) -> Result<Vec<PubkeyEmailConfirmation>, RepositoryError> {
+        if pubkeys.is_empty() {
+            return Ok(vec![]);
+        }
+
+        let rows: Vec<PubkeyEmailConfirmation> = sqlx::query_as(
+            "SELECT
+                pubkey,
+                (email IS NOT NULL AND BTRIM(email) <> '') AS has_email,
+                (email IS NOT NULL AND BTRIM(email) <> '' AND COALESCE(email_verified, false)) AS email_verified
+             FROM users
+             WHERE pubkey = ANY($1::text[])
+               AND tenant_id = $2",
+        )
+        .bind(pubkeys)
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows)
+    }
+
     /// Delete a user account and all associated data.
     ///
     /// This performs a complete account deletion:

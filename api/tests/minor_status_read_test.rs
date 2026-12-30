@@ -398,6 +398,13 @@ async fn minor_status_read_token_is_rejected_by_every_other_service_admin_route(
             "/admin/users/batch-lookup".to_string(),
             Some(r#"{"emails":["a@example.com"]}"#),
         ),
+        (
+            "POST",
+            "/admin/users/email-confirmation/batch".to_string(),
+            Some(
+                r#"{"pubkeys":["0000000000000000000000000000000000000000000000000000000000000000"]}"#,
+            ),
+        ),
         ("GET", "/admin/email-marketing-consents".to_string(), None),
         (
             "POST",
